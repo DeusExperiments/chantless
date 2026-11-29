@@ -1,9 +1,31 @@
 # CHANTLESS workspace
 
-Chantless is the current project name. This checkout contains the migrated OnlySkills work and a curated local-only library starting with dynamic quantization, including standalone mixed-precision builds and their original evaluation receipts. The inherited paused precision-search pilot and proposed correction-learning roadmap remain distinct from completed results.
+Chantless is a capability-extraction system for frozen open-weight LLMs (Deus Experiments). The tracked tree is the release surface: engine, winner masks, receipts, and publication assets. The engine is `mvp/` (package + pinned llama.cpp toolchain), the artifacts are `masks/` (16 verified `chantless.mask/v3` winners with pinned source checkpoints and SHA256 receipts), and the docs are `README.md`, `mvp/README.md`, and `explainer/design-notes.md`.
 
-The `references/prism-dynquant-work` symlink points to the excluded `prism-dynquant-work/` copy within this checkout. Its local migration was explicitly authorized. Do not stage, force-add, publish, or upload that library, its private source snapshots, or restricted weights. Keep `/references/`, `/prism-dynquant-work/`, and `/.local/` excluded from Git. New credentials, archives, and model weights remain ignored.
+## Layout
 
-The user authorized removing pre-dynamic-quantization research from the checkout on October 12, 2026, with recoverable originals outside it. Active navigation begins at dynamic quantization. Preserve the retained original receipts, source filenames, schemas, URLs, pinned repository identities, experiment names and provenance. Clearly label curated source subsets and conversation excerpts; never present edited excerpts as verbatim archives. Use current Chantless labels for active documentation and UI. This destination intentionally starts with fresh Git history, per the user's instruction; do not import the old commits. The original OnlySkills folder and the copied old Git metadata backup were removed by explicit user authorization on October 5, 2026; a subsequent authorized Trash emptying permanently removed those copies. They are no longer recoverable through Trash. Work from this Chantless directory and do not import old Git history. Cleanup receipts are in `.local/old-folder-removal-receipt.json` and `.local/trash-emptying-receipt.json`.
+- `mvp/` — `chantless` Python package (`mvp/chantless/`), C++ scorers (`mvp/tools/`), unified llama.cpp patch (`mvp/patches/`), configs, tests.
+- `masks/` — 16 shipped winner masks; catalog and receipts in `masks/README.md`.
+- `blog/` — in-flight article revision (untracked; commit decision pending). Its `data/claim_ledger.json` is pinned to commit `c8e9286` and must be refreshed before publication.
+- `demos/` — static Atlas audio demo snapshot (untracked; its own GitHub-Pages deployment plan in `demos/site/README.md`).
+- `scripts/` — `build_toolchain.sh` (tracked) and `serve_blog_review.py` (untracked, local blog review loop).
+- `runs/pilot/pod_artifacts/` — single 122 MB tgz from the paused precision-search pilot; no manifest.
+- `krishna-writing-data/` — **local-only private research data** (ModelScope prism writing datasets, `prism-private-writing/`). Excluded via `.git/info/exclude` (local-only, not in `.gitignore`). Never stage, force-add, publish, or upload it.
+- `.local/` — local-only state: receipts, venvs, caches, blog-review JSON, prior website work (~15 GB). Excluded via `.gitignore`. `.local/current-context-links.md` contains dead links as of 2026-11-30 and is not a reliable navigation doc.
 
-The private origin is `git@github.com:DeusExperiments/chantless.git`. Local copy and identity updates are authorized; new commits, pushes, publication, paid compute, and promotion of private reference material into tracked release content require further explicit authorization. Do not infer model results from a successful migration or renamed explainer.
+## Git
+
+- Fresh history is intentional, per user instruction; do not import the old OnlySkills commits. The original OnlySkills folder and copied Git metadata backup were removed by explicit user authorization on October 5, 2026 (receipts: `.local/old-folder-removal-receipt.json`, `.local/trash-emptying-receipt.json`); a subsequent authorized Trash emptying made those copies unrecoverable.
+- Remotes: `origin` = `git@github.com:tokenbender/chantless.git` (pushable); `upstream` = `git@github.com:DeusExperiments/chantless.git` (no-push).
+- The dynamic-quantization working library (`prism-dynquant-work/`, `references/`) was removed by explicit user authorization on November 20, 2026 (receipt: `.local/prism-dynquant-removal-receipt.json`). Its surviving lineage: the imported `qwen38-27b-dynquant-k34/k94` masks (Path B import, original Terminal-Bench 2.1 receipts preserved in `masks/README.md`) and Qwen3.8 run receipts under `.local/stage1-qwen38/` and `.local/deepswe11_qwen38_pi/`.
+
+## Preservation rules
+
+- Preserve retained original receipts, source filenames, schemas, URLs, pinned repository identities, experiment names, and provenance.
+- Clearly label curated source subsets and conversation excerpts; never present edited excerpts as verbatim archives.
+- Do not infer model results from a successful migration or a renamed explainer.
+
+## Authorization boundaries
+
+- Pushes, publication (website / Hugging Face), paid compute, and promotion of private reference material into tracked release content require explicit authorization.
+- Keep `krishna-writing-data/` and `.local/` out of Git. New credentials, archives, and model weights remain ignored.
