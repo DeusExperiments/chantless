@@ -14,4 +14,6 @@ jobs:
         with:
           python-version: '3.11'
       - run: python -m pip install -e ".[dev]"
+      # Core gate only: the mask schema + SHA256-exact builder contract. Other suites
+      # (envs, sweeps, e2e builds) need local artifacts/hardware and run out of CI.
       - run: python -m pytest mvp/tests/test_mask_v3_and_builder.py -q

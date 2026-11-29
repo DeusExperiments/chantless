@@ -39,6 +39,17 @@ chantless bench \
 
 ---
 
+## Repository Map
+
+| Path | What it is |
+| :--- | :--- |
+| `mvp/` | The engine: `chantless` package, unified `llama.cpp @ afe77e18` patch, C++ scorers, configs, tests |
+| `masks/` | 16 verified winner masks + pinned source checkpoints and SHA256 receipts |
+| `scripts/` | `build_toolchain.sh` (pinned toolchain bootstrap) |
+| `.local/` | Local-only state (toolchain builds, caches, receipts) — excluded from Git |
+
+---
+
 ## Verified Winners
 
 All **`16` trophy masks** (`6.4–52.8 KB`, zero trained floats) and SHA256 receipts live in [`masks/README.md`](masks/README.md).

@@ -1,9 +1,8 @@
 # Local Claude Code session state
 .claude/
 
-# Local research library and migration checkpoints must not be uploaded.
-/prism-dynquant-work/
-/references/
+# Local-only private research data and migration checkpoints must not be uploaded.
+/krishna-writing-data/
 /.local/
 .DS_Store
 # New local archives, weights, and credentials (existing tracked receipts remain tracked).
