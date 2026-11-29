@@ -27,5 +27,6 @@ Chantless is a capability-extraction system for frozen open-weight LLMs (Deus Ex
 
 ## Authorization boundaries
 
+- Default push target is `origin` (private) only. Push to `upstream` (public `DeusExperiments/chantless`) only when specifically told in the same message.
 - Pushes, publication (website / Hugging Face), paid compute, and promotion of private reference material into tracked release content require explicit authorization.
 - Keep `krishna-writing-data/` and `.local/` out of Git. New credentials, archives, and model weights remain ignored.
