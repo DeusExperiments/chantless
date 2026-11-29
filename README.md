@@ -110,5 +110,5 @@ All **`16` trophy masks** (`6.4–52.8 KB`, zero trained floats) and SHA256 rece
 
 ## Documentation
 
-- [Verified Winner Masks & SHA256 Receipts](masks/README.md) · [Engine Reference](mvp/README.md) · [Architecture & Design Notes](explainer/design-notes.md)
+- [Verified Winner Masks & SHA256 Receipts](masks/README.md) · [Engine Reference](mvp/README.md)
 - Example configs: [extract-example.yaml](mvp/configs/extract-example.yaml) · [learn-example.yaml](mvp/configs/learn-example.yaml) · [local-smoke.json](mvp/configs/local-smoke.json)
