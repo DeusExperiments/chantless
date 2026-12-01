@@ -76,8 +76,6 @@ def main():
     bd.add_argument("--threads", type=int, default=8)
     bd.add_argument("--shards", type=int, default=0, help="parallel llama-quantize CPU worker shards (0 = auto)")
     bd.add_argument("--work", help="deterministic scratch directory (defaults next to --out)")
-    bd.add_argument("--gptq", metavar="CORPUS", help="optional: then re-pick levels with GPTQ on this task text, as `chantless gptq` "
-                    "(needs --hf-dir with weights and the train extra; same size, but not SHA256-stable across GPUs)")
 
     gq = sub.add_parser("gptq", help="re-pick a built GGUF's Q2_K/Q3_K/Q4_K/Q8_0 levels with GPTQ on task text (same bytes)")
     gq.add_argument("--gguf", required=True, help="built specialist GGUF (output of `build`)")
@@ -381,11 +379,6 @@ def main():
         return
 
     if a.cmd == "build":
-        gptq_mod = None
-        if a.gptq:
-            if not a.hf_dir:
-                raise SystemExit("--gptq needs --hf-dir (HF weights + tokenizer of the same base)")
-            gptq_mod = _gptq_ready(a.source, a.gptq)
         from . import builder as bmod, gguf_ops, mask as mk
         from .runtime import Toolchain
         groups, _ = gguf_ops.adapter_from_gguf(a.source, a.hf_dir)
@@ -399,11 +392,7 @@ def main():
         finally:
             if created_work and not a.work:
                 shutil.rmtree(work_p, ignore_errors=True)
-        out = res.to_dict()
-        if gptq_mod is not None:
-            rep = gptq_mod.relevel(a.out, a.source, a.hf_dir, a.gptq, a.out, log=_stderr)
-            out["gptq"] = {k: v for k, v in rep.items() if k not in ("tensors", "skipped")}
-        print(json.dumps(out, indent=2))
+        print(json.dumps(res.to_dict(), indent=2))
         return
 
     if a.cmd == "gptq":
