@@ -115,6 +115,7 @@ All **`16` trophy masks** (`6.4–52.8 KB`, zero trained floats) and SHA256 rece
 | **Multi-Cell Sweeps** | `chantless sweep` | Declarative matrix runner across models, tasks, and budgets | `--launcher local\|ssh\|modal\|colab`, `--dry-run`, auto-resume, `--stop-on-failure` |
 | **Mask Algebra & Import** | `chantless mask <cmd>` | Git-like operations on `chantless.mask/v3` across all `22` native `llama-quantize` ggml types (`F32..IQ1_S`) | `inspect`, `diff`, `fork`, `merge` (`apprentice` / `specialist`), `pull` (`hf://`/`https://` SHA256-pinned), `import` (`--from-gguf`, `--from-tensor-types`, `--from-spec`) |
 | **Deterministic Build** | `chantless build` | SHA256-exact standalone GGUF compilation from stock BF16 + mask | Auto sharded `llama-quantize` (`--shards`, `--threads`), `--hf-dir` shared-KV resolution, `--imatrix` isolation |
+| **GPTQ Re-levelling** | `chantless gptq`, `build --gptq` | Re-picks a built GGUF's `Q2_K`/`Q3_K`/`Q4_K`/`Q8_0` levels with GPTQ on task text; scales, header and size unchanged (not SHA256-stable across GPUs) | `--corpus <run>/proxy/stats_corpus.txt`, `--hf-dir`, `--tokens`, `--damp`, `--report`; optional in one step: `build --gptq <corpus>` |
 | **Serve & Telemetry** | `chantless serve` / `bench` | OpenAI-compatible serving & benchmarking with structured JSON receipts | Direct `--model` or `--source + --mask` (SHA256 build cache), `--compare`, live per-PID VRAM, `/metrics`, clean `SIGTERM` |
 
 ---

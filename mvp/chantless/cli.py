@@ -6,6 +6,7 @@ import json
 import os
 import shutil
 import signal
+import sys
 from pathlib import Path
 
 from .pipeline import PHASES, Run
@@ -31,6 +32,30 @@ def _load_validated(path: str, kind: str, overrides: list[str] | None):
         raise SystemExit(f"config validation failed ({path}):\n{e}")
 
 
+def _stderr(msg: str) -> None:
+    print(msg, file=sys.stderr, flush=True)    # progress off stdout, which carries the JSON result
+
+
+def _gptq_ready(source: str, *files: str):
+    """The `gptq` module, once its inputs exist and `source` is BF16 (its columns are matched exactly to the HF weights)."""
+    try:
+        from . import gptq
+    except ImportError as e:
+        raise SystemExit(f"GPTQ needs the train extra (pip install -e '.[train]'): {e}")
+    for p in (source, *files):
+        if not Path(p).is_file():
+            raise SystemExit(f"not a file: {p}")
+    from . import lattice
+    src = lattice.Artifact(source)
+    try:
+        kinds = {t["type"] for n, t in src.tensors.items() if n.startswith("blk.") and len(t["dims"]) >= 2}
+    finally:
+        src.close()
+    if "BF16" not in kinds or kinds - {"BF16", "F32"}:
+        raise SystemExit(f"--source must be the BF16 GGUF the specialist was built from; its block weights are {sorted(kinds)}")
+    return gptq
+
+
 def main():
     ap = argparse.ArgumentParser(prog="chantless")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -51,6 +76,20 @@ def main():
     bd.add_argument("--threads", type=int, default=8)
     bd.add_argument("--shards", type=int, default=0, help="parallel llama-quantize CPU worker shards (0 = auto)")
     bd.add_argument("--work", help="deterministic scratch directory (defaults next to --out)")
+    bd.add_argument("--gptq", metavar="CORPUS", help="optional: then re-pick levels with GPTQ on this task text, as `chantless gptq` "
+                    "(needs --hf-dir with weights and the train extra; same size, but not SHA256-stable across GPUs)")
+
+    gq = sub.add_parser("gptq", help="re-pick a built GGUF's Q2_K/Q3_K/Q4_K/Q8_0 levels with GPTQ on task text (same bytes)")
+    gq.add_argument("--gguf", required=True, help="built specialist GGUF (output of `build`)")
+    gq.add_argument("--source", required=True, help="the BF16 source GGUF it was built from")
+    gq.add_argument("--hf-dir", required=True, help="HF model directory of the same base (weights + tokenizer)")
+    gq.add_argument("--corpus", required=True, help="task calibration text, e.g. <run>/proxy/stats_corpus.txt")
+    gq.add_argument("--out", required=True, help="output GGUF path (same size as --gguf)")
+    gq.add_argument("--tokens", type=int, default=120_000, help="calibration tokens to use")
+    gq.add_argument("--seq", type=int, default=512, help="calibration sequence length")
+    gq.add_argument("--damp", type=float, default=0.01, help="Hessian dampening, as a fraction of its mean diagonal")
+    gq.add_argument("--device", help="torch device (default: cuda if available)")
+    gq.add_argument("--report", help="optional JSON report path (per-tensor loss before/after, skipped tensors)")
 
     pl = sub.add_parser("plan", help="estimate moves, episodes, tokens, wall-clock and cost without running")
     pl.add_argument("--config", required=True)
@@ -342,6 +381,11 @@ def main():
         return
 
     if a.cmd == "build":
+        gptq_mod = None
+        if a.gptq:
+            if not a.hf_dir:
+                raise SystemExit("--gptq needs --hf-dir (HF weights + tokenizer of the same base)")
+            gptq_mod = _gptq_ready(a.source, a.gptq)
         from . import builder as bmod, gguf_ops, mask as mk
         from .runtime import Toolchain
         groups, _ = gguf_ops.adapter_from_gguf(a.source, a.hf_dir)
@@ -355,7 +399,20 @@ def main():
         finally:
             if created_work and not a.work:
                 shutil.rmtree(work_p, ignore_errors=True)
-        print(json.dumps(res.to_dict(), indent=2))
+        out = res.to_dict()
+        if gptq_mod is not None:
+            rep = gptq_mod.relevel(a.out, a.source, a.hf_dir, a.gptq, a.out, log=_stderr)
+            out["gptq"] = {k: v for k, v in rep.items() if k not in ("tensors", "skipped")}
+        print(json.dumps(out, indent=2))
+        return
+
+    if a.cmd == "gptq":
+        gptq = _gptq_ready(a.source, a.gguf, a.corpus)
+        rep = gptq.relevel(a.gguf, a.source, a.hf_dir, a.corpus, a.out, tokens=a.tokens, seq=a.seq, damp=a.damp,
+                           device=a.device, log=_stderr)
+        if a.report:
+            gptq.write_report(rep, a.report)
+        print(json.dumps({k: v for k, v in rep.items() if k not in ("tensors", "skipped")}, indent=2))
         return
 
     overrides = list(getattr(a, "overrides", None) or [])

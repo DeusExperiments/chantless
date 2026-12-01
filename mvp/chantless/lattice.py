@@ -1,9 +1,12 @@
-"""Fixed quantization grids (`Q4_K`, `Q8_0`) and in-place level updates on built GGUF files.
+"""Fixed quantization grids (`Q2_K`, `Q3_K`, `Q4_K`, `Q8_0`) and in-place level updates on built GGUF files.
 
 A Q4_K or Q8_0 tensor is a fixed grid: value = lo + step * level, with lo and step fixed per sub-block and
 only the integer levels free. Learning moves levels and leaves lo and step alone, so training simulates the
 shipped weights exactly, a level change cannot be erased by rounding, and writing the result back changes
 tensor bytes only: same header, same offsets, same file size. Other tiers stay frozen.
+
+`TOP` lists the tiers `learn` adapts. `GRID_TOP` adds `Q2_K` and `Q3_K`, which `decode`/`encode` also handle and
+`gptq` re-levels; `learn` keeps its own set unchanged.
 """
 from __future__ import annotations
 
@@ -19,6 +22,27 @@ from . import gguf_ops
 Q4_BLOCK, Q4_BYTES = 256, 144
 Q8_BLOCK, Q8_BYTES = 32, 34
 TOP = {"Q4_K": 15, "Q8_0": 255}
+GRID_TOP = {**TOP, "Q3_K": 7, "Q2_K": 3}
+Q2_BYTES, Q3_BYTES = 84, 110
+
+
+def _q23_index() -> tuple[np.ndarray, ...]:
+    """Q2_K/Q3_K packing: weight n*128 + j*32 + l of a 256-block sits in qs byte n*32 + l at bit shift 2j; the Q3_K high
+    bit sits in hmask byte l at bit n*4 + j (same order as dequantize_row_q2_K / q3_K)."""
+    n, j, l = np.meshgrid(np.arange(2), np.arange(4), np.arange(32), indexing="ij")
+    return ((n * 128 + j * 32 + l).reshape(-1), (n * 32 + l).reshape(-1), (2 * j).reshape(-1),
+            (n * 4 + j).reshape(-1), l.reshape(-1))
+
+
+_W, _QB, _QSH, _HBIT, _HB = _q23_index()
+
+
+def _q3_scales(s: np.ndarray) -> np.ndarray:
+    """Signed 6-bit scales of the 16 sub-blocks of a Q3_K block, from its 12 packed bytes."""
+    lo, hi = s[:, :8], s[:, 8:]
+    low = np.stack([lo & 0x0F, lo >> 4], 1).reshape(-1, 16)
+    high = np.stack([(hi >> k) & 3 for k in (0, 2, 4, 6)], 1).reshape(-1, 16)
+    return (low | (high << 4)).astype(np.float32) - 32
 
 
 def _half(b: np.ndarray) -> np.ndarray:
@@ -66,6 +90,23 @@ def decode(raw: bytes | memoryview, kind: str) -> Grid:
         lv = (b[:, 2:].astype(np.int16) ^ 0x80).astype(np.uint8)        # int8 q -> level q + 128
         step = np.repeat(d, Q8_BLOCK)
         return Grid(lv.reshape(-1), -128 * step, step, 255)
+    if kind in ("Q2_K", "Q3_K"):
+        if kind == "Q2_K":
+            b = a.reshape(-1, Q2_BYTES)
+            sc, qs, d, dmin = b[:, :16], b[:, 16:80], _half(b[:, 80:82]), _half(b[:, 82:84])
+            step16 = d[:, None] * (sc & 0xF).astype(np.float32)
+            lo16 = -dmin[:, None] * (sc >> 4).astype(np.float32)
+            lv = np.empty((len(b), 256), np.uint8)
+            lv[:, _W] = (qs[:, _QB] >> _QSH) & 3
+        else:
+            b = a.reshape(-1, Q3_BYTES)
+            hm, qs, d = b[:, :32], b[:, 32:96], _half(b[:, 108:110])
+            step16 = d[:, None] * _q3_scales(b[:, 96:108])
+            lo16 = -4 * step16
+            lv = np.empty((len(b), 256), np.uint8)
+            lv[:, _W] = ((qs[:, _QB] >> _QSH) & 3) | (((hm[:, _HB] >> _HBIT) & 1) << 2)
+        return Grid(lv.reshape(-1), np.repeat(lo16, 16, axis=1).reshape(-1), np.repeat(step16, 16, axis=1).reshape(-1),
+                    GRID_TOP[kind])
     raise ValueError(f"no grid for {kind}")
 
 
@@ -79,6 +120,19 @@ def encode(raw: bytes | memoryview, kind: str, levels: np.ndarray) -> bytes:
     elif kind == "Q8_0":
         b = b.reshape(-1, Q8_BYTES)
         b[:, 2:] = (levels.reshape(-1, Q8_BLOCK) ^ 0x80)
+    elif kind in ("Q2_K", "Q3_K"):
+        b = b.reshape(-1, Q2_BYTES if kind == "Q2_K" else Q3_BYTES)
+        lv = np.asarray(levels, np.uint8).reshape(len(b), 256)[:, _W]
+        qs = np.zeros((len(b), 64), np.uint8)
+        for k in range(256):
+            qs[:, _QB[k]] |= ((lv[:, k] & 3) << _QSH[k]).astype(np.uint8)
+        if kind == "Q2_K":
+            b[:, 16:80] = qs
+        else:
+            hm = np.zeros((len(b), 32), np.uint8)
+            for k in range(256):
+                hm[:, _HB[k]] |= (((lv[:, k] >> 2) & 1) << _HBIT[k]).astype(np.uint8)
+            b[:, :32], b[:, 32:96] = hm, qs
     else:
         raise ValueError(f"no grid for {kind}")
     return b.tobytes()
