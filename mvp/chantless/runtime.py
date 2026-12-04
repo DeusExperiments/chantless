@@ -58,7 +58,8 @@ class LlamaServer:
                  kv_type: str = "f16", log: str | os.PathLike | None = None, extra: list[str] | None = None,
                  host: str = "127.0.0.1", port: int | None = None, metrics: bool = False,
                  alias: str | None = None, cache_prompt: bool = False, webui: bool = False,
-                 special: bool = False, flash_attn: str = "on"):
+                 special: bool = False, flash_attn: str = "on",
+                 mtp_model: str | os.PathLike | None = None):
         self.tc, self.model, self.gpu, self.slots = tc, str(model), gpu, slots
         self.ctx = ctx_per_slot * slots
         self.kv_type = kv_type
@@ -70,6 +71,7 @@ class LlamaServer:
         self.webui = webui
         self.special = bool(special)
         self.flash_attn = "on" if flash_attn is None else str(flash_attn)
+        self.mtp_model = str(mtp_model) if mtp_model is not None else None
         self.log = log
         self.extra = list(extra) if extra is not None else []
         self.proc: subprocess.Popen | None = None
@@ -101,6 +103,8 @@ class LlamaServer:
                     cmd += ["--lazy-mode", "auto"]
             except Exception:
                 pass
+        if self.mtp_model and "--spec-type" not in self.extra and "--spec-draft-model" not in self.extra:
+            cmd += ["--spec-type", "draft-mtp", "--spec-draft-model", self.mtp_model]
         cmd += list(self.extra)
         if self.log:
             Path(self.log).parent.mkdir(parents=True, exist_ok=True)

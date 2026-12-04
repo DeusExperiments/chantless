@@ -239,6 +239,7 @@ def bench_one(
     special: bool | None = None,
     cache_prompt: bool = False,
     flash_attn: str = "on",
+    mtp_model: str | Path | None = None,
 ) -> dict[str, Any]:
     tc = Toolchain(Path(llama_bin).resolve(), Path("/bin/true"), [gpu])
     prompt = _make_bench_prompt(prompt_tokens)
@@ -278,6 +279,7 @@ def bench_one(
             webui=False,
             special=use_special,
             flash_attn=flash_attn,
+            mtp_model=mtp_model,
         ) as srv:
             boot_s = round(time.perf_counter() - t_boot0, 3)
             pid = srv.proc.pid if srv.proc else -1
@@ -411,6 +413,7 @@ def serve_live(
     special: bool | None = None,
     cache_prompt: bool = False,
     flash_attn: str = "on",
+    mtp_model: str | Path | None = None,
 ) -> dict[str, Any]:
     tc = Toolchain(Path(llama_bin).resolve(), Path("/bin/true"), [gpu])
     stop_ev = threading.Event()
@@ -445,6 +448,7 @@ def serve_live(
             webui=webui,
             special=use_special,
             flash_attn=flash_attn,
+            mtp_model=mtp_model,
         ) as srv:
             pid = srv.proc.pid if srv.proc else -1
             startup = {

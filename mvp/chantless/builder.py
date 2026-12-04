@@ -370,7 +370,13 @@ class SpliceProbeBuilder:
         to_build = [t for t in req_tiers if t not in tier_paths]
 
         def _uniform_mask(tier_name: str) -> dict:
-            return {**base_mask, "groups": {g: {"tier": maskmod.clip(inner.groups[g], tier_name, ladder)} for g in base_mask["groups"]}}
+            out_groups = {}
+            for g in base_mask["groups"]:
+                if inner.groups[g].get("lazy"):
+                    out_groups[g] = {"tier": base_mask["groups"][g]["tier"]}
+                else:
+                    out_groups[g] = {"tier": maskmod.clip(inner.groups[g], tier_name, ladder)}
+            return {**base_mask, "groups": out_groups}
 
         def _build_one(tier_name: str) -> tuple[str, Path]:
             tp = cdir / f"u-{tier_name}.gguf"
@@ -411,7 +417,16 @@ class SpliceProbeBuilder:
             fb = gguf_ops.file_bytes(tp)
             data_b = sum(t["n_bytes"] for t in sh.tensors)
             fallbacks = {t["name"]: t["type"] for t in sh.tensors if t["name"] in types and t["type"] != types[t["name"]].upper()}
-            return BuildResult(str(out_p), fb, data_b, self.inner.source_params, fb * 8 / self.inner.source_params, types, [], fallbacks)
+            lazy_names = {n for g in self.inner.groups.values() if g.get("lazy") for n in g["quantizable"] + g["fixed"]}
+            core_bytes = core_bpw = None
+            if lazy_names:
+                sh_map = {t["name"]: t for t in sh.tensors}
+                lazy_b = sum(sh_map[n]["n_bytes"] for n in lazy_names if n in sh_map)
+                lazy_p = sum(sh_map[n]["n_elements"] for n in lazy_names if n in sh_map)
+                core_bytes = max(0, fb - lazy_b)
+                core_bpw = core_bytes * 8 / max(1, self.inner.source_params - lazy_p)
+            return BuildResult(str(out_p), fb, data_b, self.inner.source_params, fb * 8 / self.inner.source_params, types, [], fallbacks,
+                               core_bytes=core_bytes, core_bpw=core_bpw)
         for n, t in types.items():
             if t != "BF16" and (t not in self.tier_map or n not in self.tier_map[t]):
                 self.fallbacks += 1
@@ -444,7 +459,8 @@ class SpliceProbeBuilder:
         tmp = Path(str(out_p) + ".part")
         with open(tmp, "wb") as f:
             f.write(b"GGUF" + struct.pack("<IQQ", bh.version, len(plan), bh.n_kv))
-            f.write(bh.m[bh.kv_start : bh.kv_end])
+            with memoryview(bh.m) as bmv:
+                gguf_ops._write_mv(f, bmv, bh.kv_start, bh.kv_end - bh.kv_start)
             f.write(ti)
             pos = f.tell()
             f.write(b"\0" * ((pos + A - 1) // A * A - pos))
@@ -454,13 +470,22 @@ class SpliceProbeBuilder:
                 if new_off > cur:
                     f.write(b"\0" * (new_off - cur))
                 s = sh.data_start + st_t["offset"]
-                f.write(sh.m[s : s + st_t["n_bytes"]])
+                with memoryview(sh.m) as smv:
+                    gguf_ops._write_mv(f, smv, s, st_t["n_bytes"])
             end_pos = f.tell()
             f.write(b"\0" * ((end_pos + A - 1) // A * A - end_pos))
         os.replace(tmp, out_p)
         fb = gguf_ops.file_bytes(out_p)
         data_b = sum(st_t["n_bytes"] for _, st_t, _ in plan)
-        return BuildResult(str(out_p), fb, data_b, self.inner.source_params, fb * 8 / self.inner.source_params, types, sorted(drop_set), fallbacks)
+        lazy_names = {n for g in self.inner.groups.values() if g.get("lazy") for n in g["quantizable"] + g["fixed"]}
+        core_bytes = core_bpw = None
+        if lazy_names:
+            lazy_b = sum(st_t["n_bytes"] for _, st_t, _ in plan if st_t["name"] in lazy_names)
+            lazy_p = sum(st_t["n_elements"] for _, st_t, _ in plan if st_t["name"] in lazy_names)
+            core_bytes = max(0, fb - lazy_b)
+            core_bpw = core_bytes * 8 / max(1, self.inner.source_params - lazy_p)
+        return BuildResult(str(out_p), fb, data_b, self.inner.source_params, fb * 8 / self.inner.source_params, types, sorted(drop_set), fallbacks,
+                           core_bytes=core_bytes, core_bpw=core_bpw)
 
     def release_cache(self) -> None:
         self.base_h.close()
