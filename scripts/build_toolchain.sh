@@ -47,7 +47,8 @@ while [[ $# -gt 0 ]]; do
         --qwen4)
             LLAMA_COMMIT="59b716523f1ba73be12a9f0f51eb4c072b7fa523"
             LLAMA_DIR_NAME="llama-qwen4exp"
-            APPLY_PATCH=0
+            PATCH_FILE="$REPO_ROOT/mvp/patches/llama-cpp-59b71652-chantless.patch"
+            APPLY_PATCH=1
             shift
             ;;
         --backend) BACKEND="$2"; shift 2 ;;

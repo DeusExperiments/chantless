@@ -806,11 +806,6 @@ def write_variable_width(
                     if f"{arch}.feed_forward_length" in kvs and not isinstance(kvs[f"{arch}.feed_forward_length"], list):
                         kv_updates[f"{arch}.feed_forward_length"] = widths_arr[0]
                 else:
-                    if arch == "qwen4exp":
-                        raise ValueError(
-                            "qwen4exp requires uniform expert_feed_forward_length across layers on unpatched llama.cpp; "
-                            f"got non-uniform widths {sorted(set(widths_arr))}"
-                        )
                     kv_updates[f"{arch}.expert_feed_forward_length"] = widths_arr
                     if f"{arch}.feed_forward_length" in kvs:
                         kv_updates[f"{arch}.feed_forward_length"] = widths_arr
