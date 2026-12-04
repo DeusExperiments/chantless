@@ -113,6 +113,10 @@ class ServingConfig(StrictModel):
     flash_attn: Literal["on", "off", "auto"] = "on"
     special: bool | None = None
     use_chat_completions: bool | None = None
+    mtp_model: str | None = None
+    source_url: str | None = None
+    source_model: str | None = None
+    extra: list[str] | None = None
 
 
 class PoolConfig(StrictModel):

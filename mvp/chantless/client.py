@@ -54,12 +54,16 @@ class ChatClient:
         chat_template_kwargs: dict | None = None,
         dialect: str | None = None,
         cache_prompt: bool | None = None,
+        model: str | None = None,
+        is_external: bool = False,
     ):
         self.base_url = base_url.rstrip("/")
         self.decoding = dict(decoding)
         self.timeout = timeout
         self.retries = retries
         self.dialect = dialect
+        self.model = model
+        self.is_external = bool(is_external)
         self._explicit_chat_template_kwargs = dict(chat_template_kwargs) if chat_template_kwargs is not None else None
         self.chat_template_kwargs = (
             dict(self._explicit_chat_template_kwargs)
@@ -108,10 +112,15 @@ class ChatClient:
             "messages": messages,
             "seed": int(seed),
             "max_tokens": int(max_tokens),
-            "chat_template_kwargs": ctk,
         }
+        if self.model:
+            body["model"] = self.model
+        if ctk:
+            body["chat_template_kwargs"] = ctk
+        elif not self.is_external:
+            body["chat_template_kwargs"] = ctk
         eff_cp = self.cache_prompt if cache_prompt is None else bool(cache_prompt)
-        if not eff_cp:
+        if not eff_cp and not self.is_external:
             body["cache_prompt"] = False
         if tools:
             body["tools"] = tools

@@ -321,7 +321,12 @@ class Run:
             self.ev = Evaluator(self.tc, self.env, decoding, serv_slots,
                                 ctx_per_slot, self.dep["kv_type"], self.dir / "episodes",
                                 cache_prompt=cache_prompt, special=special, flash_attn=flash_attn,
-                                use_chat_completions=use_chat_completions)
+                                extra=serving.get("extra"),
+                                use_chat_completions=use_chat_completions,
+                                mtp_model=serving.get("mtp_model"),
+                                source_model_path=self.src,
+                                source_url=serving.get("source_url"),
+                                source_model_name=serving.get("source_model"))
         self.t0 = time.time()
 
     def _seed_source_scores(self, sd: dict):

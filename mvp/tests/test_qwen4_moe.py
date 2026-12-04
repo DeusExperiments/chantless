@@ -392,3 +392,76 @@ def test_qwen4_pin_groups_tensors_and_target_core_bytes(tmp_path: Path) -> None:
         rlb = pipeline.lazy_group_bytes(rbm, rgroups, rpg)
         assert 11_400_000_000 <= rlb <= 11_650_000_000, f"unexpected PLE lazy bytes: {rlb}"
 
+
+def test_evaluator_external_source_and_jinja_mtp(tmp_path: Path, monkeypatch) -> None:
+    from chantless import client as clmod, config as cfgmod, evaluator as evmod
+
+    sc = cfgmod.ServingConfig(
+        slots_per_gpu=4,
+        ctx_per_slot=32768,
+        cache_prompt=True,
+        mtp_model="/models/mtp.gguf",
+        source_url="http://127.0.0.1:8000",
+        source_model="Qwen/Qwen4-35B-A3B-FP8",
+    )
+    assert sc.source_url == "http://127.0.0.1:8000" and sc.mtp_model == "/models/mtp.gguf"
+
+    class _DummyEnv:
+        name = "apprentice"
+        classifier = False
+        dialect = None
+
+    class _DummyTC:
+        gpus = ["0"]
+
+    captured: list[dict] = []
+
+    class _FakeLlamaServer:
+        def __init__(self, tc, model, **kw):
+            captured.append({"model": model, **kw})
+            self.url = "http://127.0.0.1:9999"
+            self.special = False
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            return False
+
+    monkeypatch.setattr(evmod, "LlamaServer", _FakeLlamaServer)
+    ev = evmod.Evaluator(
+        _DummyTC(), _DummyEnv(), {"temperature": 0.7}, 4, 32768, "f16", tmp_path,
+        mtp_model="/models/mtp.gguf",
+        source_model_path="/models/src-bf16.gguf",
+        source_url="http://127.0.0.1:8000",
+        source_model_name="Qwen/Qwen4-35B-A3B-FP8",
+    )
+    with ev.servers("/models/src-bf16.gguf") as srvs:
+        assert len(srvs) == 1 and isinstance(srvs[0], evmod.ExternalServer)
+        assert srvs[0].url == "http://127.0.0.1:8000"
+        assert srvs[0].model_name == "Qwen/Qwen4-35B-A3B-FP8"
+    assert captured == []
+
+    with ev.servers("/models/cand.gguf") as srvs:
+        assert len(srvs) == 1 and srvs[0].url == "http://127.0.0.1:9999"
+    assert len(captured) == 1
+    assert "--jinja" in captured[0]["extra"]
+    assert captured[0]["mtp_model"] == "/models/mtp.gguf"
+
+    # Verify ChatClient sends "model" and omits llama.cpp-only cache_prompt for external servers
+    sent_bodies: list[dict] = []
+
+    class _FakeResp:
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def read(self): return json.dumps({"choices": [{"message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}]}).encode()
+
+    def _fake_urlopen(req, timeout=None):
+        sent_bodies.append(json.loads(req.data.decode()))
+        return _FakeResp()
+
+    monkeypatch.setattr(clmod.urllib.request, "urlopen", _fake_urlopen)
+    cl = clmod.ChatClient("http://127.0.0.1:8000", {"temperature": 0.0}, model="Qwen/Qwen4-35B-A3B-FP8", is_external=True)
+    cl.chat([{"role": "user", "content": "hi"}], seed=0, max_tokens=16)
+    assert sent_bodies[0]["model"] == "Qwen/Qwen4-35B-A3B-FP8"
+    assert "cache_prompt" not in sent_bodies[0]
+
+

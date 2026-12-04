@@ -35,17 +35,33 @@ class NoServer:
         self.gpu = gpu
 
 
+class ExternalServer:
+    """Handle for an already-running OpenAI-compatible server (e.g. vLLM/SGLang for fast source rollouts)."""
+    is_external = True
+    special = False
+
+    def __init__(self, url: str, model_name: str | None = None):
+        self.url = url.rstrip("/")
+        self.model_name = model_name
+
+
 class Evaluator:
     def __init__(self, tc: Toolchain, env, decoding: dict, slots_per_gpu: int, ctx_per_slot: int, kv_type: str,
                  log_dir: str | Path, infra_retries: int = 2, scorer: BatchScorer | None = None,
                  cache_prompt: bool = False, special: bool | None = None, dialect: str | None = None,
                  flash_attn: str = "on", extra: list[str] | None = None, request_timeout: float = 600.0,
-                 use_chat_completions: bool | None = None):
+                 use_chat_completions: bool | None = None, mtp_model: str | None = None,
+                 source_model_path: str | None = None, source_url: str | None = None,
+                 source_model_name: str | None = None):
         self.tc, self.env, self.decoding = tc, env, decoding
         self.slots, self.ctx, self.kv = slots_per_gpu, ctx_per_slot, kv_type
         self.cache_prompt = bool(cache_prompt)
         self.flash_attn = "on" if flash_attn is None else str(flash_attn)
         self.extra = list(extra) if extra is not None else []
+        self.mtp_model = str(mtp_model) if mtp_model else None
+        self.source_model_path = str(source_model_path) if source_model_path else None
+        self.source_url = str(source_url).rstrip("/") if source_url else None
+        self.source_model_name = str(source_model_name) if source_model_name else None
         self.request_timeout = float(request_timeout)
         self.dialect = dialect if dialect is not None else getattr(env, "dialect", None)
         self._use_chat_completions_override: bool | None = (
@@ -114,12 +130,19 @@ class Evaluator:
         if self.classifier:
             yield [NoServer(g) for g in self.tc.gpus]
             return
+        if self.source_url and self.source_model_path and str(model) == self.source_model_path:
+            yield [ExternalServer(self.source_url, self.source_model_name)]
+            return
         eff_special = self._resolve_special(model)
+        eff_extra = list(self.extra)
+        if "--jinja" not in eff_extra:
+            eff_extra.append("--jinja")
         with contextlib.ExitStack() as st:
             srvs = [st.enter_context(LlamaServer(self.tc, model, gpu=g, slots=self.slots, ctx_per_slot=self.ctx,
                                                  kv_type=self.kv, log=self.log_dir / f"server-gpu{g or 0}.log",
                                                  cache_prompt=self.cache_prompt, special=eff_special,
-                                                 flash_attn=self.flash_attn, extra=self.extra))
+                                                 flash_attn=self.flash_attn, extra=eff_extra,
+                                                 mtp_model=self.mtp_model))
                     for g in self.tc.gpus]
             yield srvs
 
@@ -141,7 +164,12 @@ class Evaluator:
             and (callable(getattr(self.env, "run_chat", None)) or callable(getattr(self.env, "prepare_request_messages_and_tools", None)))
         )
         clients = [
-            ChatClient(s.url, self.decoding, timeout=self.request_timeout, dialect=eff_dialect, cache_prompt=self.cache_prompt)
+            ChatClient(
+                s.url, self.decoding, timeout=self.request_timeout, dialect=eff_dialect,
+                cache_prompt=self.cache_prompt,
+                model=getattr(s, "model_name", None),
+                is_external=bool(getattr(s, "is_external", False)),
+            )
             for s in srvs
         ]
         out_path = self._episode_log(tag, save)
