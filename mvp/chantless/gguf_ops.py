@@ -6,6 +6,7 @@ import mmap
 import os
 import re
 import struct
+import warnings
 from pathlib import Path
 from typing import Sequence
 
@@ -145,6 +146,17 @@ def needs_special_tokens(path: str | os.PathLike) -> bool:
         h.close()
 
 
+def needs_lazy_mode(path: str | os.PathLike) -> bool:
+    """Return True when the GGUF architecture carries a lazy hashed n-gram PLE table (e.g. qwen4exp)."""
+    h = _Hdr(path)
+    try:
+        kvs = h.parsed_kvs(skip_large_arrays=True)
+        arch = h.arch or str(kvs.get("general.architecture", ""))
+        return bool(arch and kvs.get(f"{arch}.ple.ngram_size"))
+    finally:
+        h.close()
+
+
 def _shared_kv_spec(n_layer: int, kvs: dict | None, hf_cfg: dict | None) -> tuple[int, set[int]]:
     """Return `(first_shared_layer, undroppable_kv_source_layers)`.
 
@@ -266,7 +278,11 @@ def _build_groups_and_dead(
         else:
             fixed.append(name)
 
+    inv_by_name = {t["name"]: t for t in inv}
     for g, e in groups.items():
+        ne0s = [int(inv_by_name[n]["shape"][0]) for n in e["quantizable"] if n in inv_by_name and inv_by_name[n].get("shape")]
+        if ne0s:
+            e["min_ne0"] = min(ne0s)
         if g.endswith(".attn"):
             il = int(g.split(".")[1])
             has_full_out = any(n.endswith(".attn_output.weight") for n in e["quantizable"])
@@ -639,6 +655,13 @@ def expert_importance_from_imatrix(
                 if il in im_exp and im_exp[il].shape == col_sq.shape:
                     score = (col_sq * np.maximum(im_exp[il], 0.0)).sum(axis=1) + 1e-12 * col_sq.sum(axis=1)
                 else:
+                    if imatrix_gguf is not None:
+                        got = im_exp[il].shape if il in im_exp else None
+                        warnings.warn(
+                            f"expert_importance_from_imatrix: layer {il} imatrix shape {got} != expected {col_sq.shape}; falling back to weight norm",
+                            RuntimeWarning,
+                            stacklevel=2,
+                        )
                     score = col_sq.sum(axis=1)
                 out[il] = np.argsort(-score, kind="stable").astype(np.int64)
         return out
@@ -783,6 +806,11 @@ def write_variable_width(
                     if f"{arch}.feed_forward_length" in kvs and not isinstance(kvs[f"{arch}.feed_forward_length"], list):
                         kv_updates[f"{arch}.feed_forward_length"] = widths_arr[0]
                 else:
+                    if arch == "qwen4exp":
+                        raise ValueError(
+                            "qwen4exp requires uniform expert_feed_forward_length across layers on unpatched llama.cpp; "
+                            f"got non-uniform widths {sorted(set(widths_arr))}"
+                        )
                     kv_updates[f"{arch}.expert_feed_forward_length"] = widths_arr
                     if f"{arch}.feed_forward_length" in kvs:
                         kv_updates[f"{arch}.feed_forward_length"] = widths_arr

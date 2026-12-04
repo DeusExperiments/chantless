@@ -94,6 +94,13 @@ class LlamaServer:
             cmd += ["--alias", self.alias]
         if self.special:
             cmd.append("--special")
+        if "--lazy-mode" not in self.extra:
+            try:
+                from . import gguf_ops
+                if gguf_ops.needs_lazy_mode(self.model):
+                    cmd += ["--lazy-mode", "auto"]
+            except Exception:
+                pass
         cmd += list(self.extra)
         if self.log:
             Path(self.log).parent.mkdir(parents=True, exist_ok=True)

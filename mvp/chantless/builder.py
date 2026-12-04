@@ -36,6 +36,8 @@ class BuildResult:
     types: dict[str, str]
     dropped: list[str]
     fallbacks: dict[str, str] = field(default_factory=dict)
+    core_bytes: int | None = None
+    core_bpw: float | None = None
 
     def to_dict(self) -> dict:
         d = asdict(self)
@@ -269,6 +271,10 @@ class Builder:
                 dn = f"blk.{il}.{suf}"
                 if dn in inv and inv[dn]["shape"][0] != len(idx):
                     raise RuntimeError(f"{dn}: built width {inv[dn]['shape'][0]} != mask width {len(idx)}")
+            for suf in ("ffn_gate_exps.weight", "ffn_up_exps.weight"):
+                gn = f"blk.{il}.{suf}"
+                if gn in inv and inv[gn]["shape"][1] != len(idx):
+                    raise RuntimeError(f"{gn}: built width {inv[gn]['shape'][1]} != mask width {len(idx)}")
             gu = f"blk.{il}.ffn_gate_up_exps.weight"
             if gu in inv and inv[gu]["shape"][1] != 2 * len(idx):
                 raise RuntimeError(f"{gu}: built gate_up rows {inv[gu]['shape'][1]} != {2 * len(idx)}")
@@ -276,6 +282,8 @@ class Builder:
             for suf, axis in (
                 ("ffn_down_exps.weight", 2),
                 ("ffn_gate_up_exps.weight", 2),
+                ("ffn_gate_exps.weight", 2),
+                ("ffn_up_exps.weight", 2),
                 ("ffn_gate_inp.weight", 1),
                 ("exp_probs_b.bias", 0),
             ):
@@ -286,8 +294,18 @@ class Builder:
             if inv["token_embd.weight"]["shape"][1] != expected_vocab:
                 raise RuntimeError(f"token_embd vocab {inv['token_embd.weight']['shape'][1]} != {expected_vocab}")
         fb = gguf_ops.file_bytes(out)
+        lazy_names = {n for g in self.groups.values() if g.get("lazy") for n in g["quantizable"] + g["fixed"]}
+        core_bytes = None
+        core_bpw = None
+        if lazy_names:
+            lazy_bytes = sum(inv[n]["n_bytes"] for n in lazy_names if n in inv)
+            lazy_params = sum(inv[n]["n_elements"] for n in lazy_names if n in inv)
+            core_bytes = max(0, fb - lazy_bytes)
+            core_params = max(1, self.source_params - lazy_params)
+            core_bpw = core_bytes * 8 / core_params
         return BuildResult(str(out), fb, sum(t["n_bytes"] for t in inv.values()), self.source_params,
-                           fb * 8 / self.source_params, types, sorted(drop), fallbacks)
+                           fb * 8 / self.source_params, types, sorted(drop), fallbacks,
+                           core_bytes=core_bytes, core_bpw=core_bpw)
 
     def cleanup(self) -> None:
         for p in self.work.glob("pruned-*.gguf"):

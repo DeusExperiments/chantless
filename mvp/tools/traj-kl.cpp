@@ -33,7 +33,20 @@
 #include <unistd.h>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <vector>
+
+template <typename T, typename = void>
+struct has_lazy_mode : std::false_type {};
+template <typename T>
+struct has_lazy_mode<T, std::void_t<decltype(std::declval<T &>().lazy_mode)>> : std::true_type {};
+
+template <typename T>
+static void enable_lazy_mode_auto(T & mp) {
+    if constexpr (has_lazy_mode<T>::value) {
+        mp.lazy_mode = static_cast<decltype(mp.lazy_mode)>(1); // LLAMA_LAZY_MODE_AUTO
+    }
+}
 
 struct Traj { std::vector<int32_t> tok; std::vector<uint32_t> tgt; };
 
@@ -157,6 +170,7 @@ int main(int argc, char ** argv) {
     llama_backend_init();
     auto mp = llama_model_default_params();
     mp.n_gpu_layers = 999;
+    enable_lazy_mode_auto(mp);
     llama_model * model = llama_model_load_from_file(model_path.c_str(), mp);
     if (!model) die("model load failed");
     const llama_vocab * vocab = llama_model_get_vocab(model);

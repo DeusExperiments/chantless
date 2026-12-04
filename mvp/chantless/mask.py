@@ -61,9 +61,27 @@ def normalize_tier(tier: str) -> str:
     return u
 
 
+def _tier_block_size(tier: str) -> int:
+    from . import gguf_ops
+    u = tier.upper()
+    for _tid, (name, blck, _sz) in gguf_ops.GGML_TYPES.items():
+        if name == u:
+            return blck
+    return 1
+
+
 def tier_allowed(group_info: dict, tier: str) -> bool:
-    """IQ tiers need importance data for every tensor of the group (llama-imatrix collects none for embeddings/output)."""
-    return tier == DROP or tier not in IMATRIX_REQUIRED or group_info.get("imatrix_ok", True)
+    """IQ tiers need importance data; K/IQ tiers also require group `min_ne0` divisible by the ggml block size."""
+    if tier == DROP:
+        return True
+    if tier in IMATRIX_REQUIRED and not group_info.get("imatrix_ok", True):
+        return False
+    min_ne0 = group_info.get("min_ne0")
+    if min_ne0 is not None:
+        blck = _tier_block_size(tier)
+        if blck > 1 and int(min_ne0) % blck != 0:
+            return False
+    return True
 
 
 def clip(group_info: dict, tier: str, ladder: list[str] | None = None) -> str:
