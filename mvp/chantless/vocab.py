@@ -310,6 +310,11 @@ def trim_gguf(src: str | os.PathLike, dst: str | os.PathLike, keep: Sequence[int
         arch = h.arch or ""
         vocab_kv_keys = {f"{arch}.vocab_size", f"{arch}.vocab_size_unpadded"} if arch else set()
         trim_tokens = len(keep) < v
+        if trim_tokens and arch and any(k == f"{arch}.ple.ngram_size" for k, _, _ in kvs):
+            raise ValueError(
+                f"{arch} uses hashed n-gram PLE ({arch}.ple.ngram_size); "
+                "Rule-P vocab renumbering would invalidate n-gram hashes."
+            )
         if trim_tokens:
             new_id = np.full(v, -1, dtype=np.int64)
             new_id[keep] = np.arange(len(keep), dtype=np.int64)

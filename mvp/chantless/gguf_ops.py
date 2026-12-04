@@ -28,6 +28,7 @@ GGML_TYPES: dict[int, tuple[str, int, int]] = {
 QUANTIZABLE_ATTN = (
     "attn_q", "attn_k", "attn_v", "attn_output", "attn_qkv", "attn_gate",
     "attn_qkv_gate", "attn_rel", "attn_sink_proj",
+    "indexer.q_proj", "indexer.k_proj",
     "ssm_out", "ssm_alpha", "ssm_beta", "ssm_beta_alpha",
 )
 QUANTIZABLE_FFN = (
@@ -35,17 +36,25 @@ QUANTIZABLE_FFN = (
     "ffn_gate_up_exps", "ffn_down_exps", "ffn_gate_exps", "ffn_up_exps",
     "ffn_gate_shexp", "ffn_up_shexp", "ffn_down_shexp",
 )
-QUANTIZABLE_PLE = ("inp_gate", "proj")
+QUANTIZABLE_PLE = ("inp_gate", "proj", "ple_key", "ple_value")
 ATTN_FIXED = (
     "attn_norm", "attn_q_norm", "attn_k_norm",
     "attn_q_inp_norm", "attn_k_inp_norm", "attn_v_inp_norm",
     "attn_k_conv", "attn_v_conv", "attn_k_conv_proj", "attn_v_conv_proj",
     "attn_post_conv", "attn_q_clip", "attn_rel_bias", "attn_rel_clip", "attn_res_query",
+    "indexer.q_norm", "indexer.k_norm",
+    "hc_attn_norm", "hc_attn_down", "hc_attn_up", "hc_attn_inject", "hc_attn_down_inject",
+    "hc_attn_mix", "hc_attn_read", "hc_attn_write", "hc_attn_fn", "hc_attn_base", "hc_attn_scale",
     "ssm_conv1d", "ssm_dt", "ssm_a", "ssm_norm",
 )
-FFN_FIXED = ("ffn_norm", "post_ffw_norm", "ffn_gate_inp", "exp_probs_b", "ffn_post_conv", "ffn_res_query")
-PLE_FIXED = ("post_norm",)
-BLK = re.compile(r"^blk\.(\d+)\.([a-z0-9_]+?)(?:\.(weight|bias))?$")
+FFN_FIXED = (
+    "ffn_norm", "post_ffw_norm", "ffn_gate_inp", "ffn_gate_inp_shexp", "ffn_post_shexp_norm",
+    "exp_probs_b", "ffn_post_conv", "ffn_res_query",
+    "hc_ffn_norm", "hc_ffn_down", "hc_ffn_up", "hc_ffn_inject", "hc_ffn_down_inject",
+    "hc_ffn_mix", "hc_ffn_read", "hc_ffn_write", "hc_ffn_fn", "hc_ffn_base", "hc_ffn_scale",
+)
+PLE_FIXED = ("post_norm", "ple_conv1d", "ple_norm_conv", "ple_norm_key", "ple_norm_query")
+BLK = re.compile(r"^blk\.(\d+)\.([a-z0-9_.]+?)(?:\.(weight|bias))?$")
 
 _SCALAR = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
 _SCALAR_FMT = {0: "<B", 1: "<b", 2: "<H", 3: "<h", 4: "<I", 5: "<i", 6: "<f", 7: "<?", 10: "<Q", 11: "<q", 12: "<d"}
@@ -86,6 +95,12 @@ def arch_info(path: str | os.PathLike) -> dict:
             out["n_expert"] = int(g("expert_count", 0) or 0)
             out["n_expert_used"] = int(g("expert_used_count", 0) or 0)
             out["n_ff_exp"] = int(g("expert_feed_forward_length", 0) or 0)
+        if f"{arch}.expert_shared_feed_forward_length" in meta:
+            out["n_ff_shexp"] = int(g("expert_shared_feed_forward_length", 0) or 0)
+        if f"{arch}.hyper_connection.count" in meta:
+            out["hc_count"] = int(g("hyper_connection.count", 0) or 0)
+        if f"{arch}.ple.ngram_size" in meta:
+            out["ple_ngram_size"] = int(g("ple.ngram_size", 0) or 0)
         n_layer = out["n_layer"]
         if f"{arch}.attention.value_length" in meta:
             out["value_length"] = int(g("attention.value_length", head_dim))
@@ -195,6 +210,12 @@ def _build_groups_and_dead(
         or int((kvs or {}).get(f"{arch}.num_loops", 0) or 0) > 1
         or int((kvs or {}).get(f"{arch}.attn_res.block_size", 0) or 0) > 0
     )
+    has_hc = (
+        arch == "qwen4exp"
+        or int((kvs or {}).get(f"{arch}.hyper_connection.count", 0) or 0) > 1
+    )
+    no_drop = has_loop or has_hc
+    has_ngram_ple = bool((kvs or {}).get(f"{arch}.ple.ngram_size"))
 
     names_present = {t["name"] for t in inv}
     dead: list[str] = []
@@ -216,7 +237,10 @@ def _build_groups_and_dead(
         elif name == "token_embd.weight":
             groups.setdefault("token_embd", {"quantizable": [], "fixed": [], "droppable": False, "kv": False, "imatrix_ok": False})["quantizable"].append(name)
         elif name == "per_layer_token_embd.weight":
-            groups.setdefault("per_layer_token_embd", {"quantizable": [], "fixed": [], "droppable": False, "kv": False, "imatrix_ok": False})["quantizable"].append(name)
+            g = groups.setdefault("per_layer_token_embd", {"quantizable": [], "fixed": [], "droppable": False, "kv": False, "imatrix_ok": False})
+            if has_ngram_ple:
+                g["lazy"] = True
+            g["quantizable"].append(name)
         elif name == "per_layer_model_proj.weight":
             groups.setdefault("per_layer_model_proj", {"quantizable": [], "fixed": [], "droppable": False, "kv": False, "imatrix_ok": True})["quantizable"].append(name)
         elif name == "output.weight":
@@ -225,17 +249,17 @@ def _build_groups_and_dead(
             i, kind = int(m.group(1)), m.group(2)
             if kind == "post_attention_norm":
                 target = "attn" if i in ffn_norms else "ffn"
-                drop_ok = False if has_loop else ((i not in kv_sources) if target == "attn" else True)
+                drop_ok = False if no_drop else ((i not in kv_sources) if target == "attn" else True)
                 g = groups.setdefault(f"blk.{i}.{target}", {"quantizable": [], "fixed": [], "droppable": drop_ok})
                 g["fixed"].append(name)
             elif kind in QUANTIZABLE_ATTN or kind in ATTN_FIXED:
-                g = groups.setdefault(f"blk.{i}.attn", {"quantizable": [], "fixed": [], "droppable": (False if has_loop else (i not in kv_sources))})
+                g = groups.setdefault(f"blk.{i}.attn", {"quantizable": [], "fixed": [], "droppable": (False if no_drop else (i not in kv_sources))})
                 (g["quantizable"] if kind in QUANTIZABLE_ATTN else g["fixed"]).append(name)
             elif kind in QUANTIZABLE_FFN or kind in FFN_FIXED:
-                g = groups.setdefault(f"blk.{i}.ffn", {"quantizable": [], "fixed": [], "droppable": (not has_loop), "kv": False, "imatrix_ok": True})
+                g = groups.setdefault(f"blk.{i}.ffn", {"quantizable": [], "fixed": [], "droppable": (not no_drop), "kv": False, "imatrix_ok": True})
                 (g["quantizable"] if kind in QUANTIZABLE_FFN else g["fixed"]).append(name)
             elif kind in QUANTIZABLE_PLE or kind in PLE_FIXED:
-                g = groups.setdefault(f"blk.{i}.ple", {"quantizable": [], "fixed": [], "droppable": (not has_loop), "kv": False, "imatrix_ok": True})
+                g = groups.setdefault(f"blk.{i}.ple", {"quantizable": [], "fixed": [], "droppable": (not no_drop), "kv": False, "imatrix_ok": True})
                 (g["quantizable"] if kind in QUANTIZABLE_PLE else g["fixed"]).append(name)
             else:
                 fixed.append(name)
@@ -247,9 +271,9 @@ def _build_groups_and_dead(
             il = int(g.split(".")[1])
             has_full_out = any(n.endswith(".attn_output.weight") for n in e["quantizable"])
             e["kv"] = bool(has_full_out and il < first_shared)
-            e["droppable"] = False if has_loop else (il not in kv_sources)
+            e["droppable"] = False if no_drop else (il not in kv_sources)
             e.setdefault("imatrix_ok", True)
-        elif has_loop and not g.startswith("_"):
+        elif no_drop and not g.startswith("_"):
             e["droppable"] = False
 
     groups["_fixed"] = {"quantizable": [], "fixed": fixed, "droppable": False}

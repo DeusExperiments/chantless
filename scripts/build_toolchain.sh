@@ -27,6 +27,7 @@ Options:
   --llama-ref REF               Git commit or ref in ggml-org/llama.cpp (default: $LLAMA_COMMIT)
   --llama-dir-name NAME         Subdirectory under --prefix for llama.cpp checkout (default: $LLAMA_DIR_NAME)
   --no-patch                    Skip applying mvp/patches/llama-cpp-afe77e18-chantless.patch
+  --qwen4                       Preset for Qwen4-35B-A3B (qwen4exp): llama.cpp @ 59b716523f1b, --no-patch
   --backend MODE                auto | cuda | metal | cpu (default: auto)
   --cuda-arch ARCH              CMAKE_CUDA_ARCHITECTURES when backend=cuda (default: native -> single-arch nvidia-smi)
   --cuda-host-compiler PATH     CMAKE_CUDA_HOST_COMPILER override (auto-prefers g++-12 over gcc-13 ICE when installed)
@@ -43,6 +44,12 @@ while [[ $# -gt 0 ]]; do
         --llama-ref) LLAMA_COMMIT="$2"; shift 2 ;;
         --llama-dir-name) LLAMA_DIR_NAME="$2"; shift 2 ;;
         --no-patch) APPLY_PATCH=0; shift ;;
+        --qwen4)
+            LLAMA_COMMIT="59b716523f1b"
+            LLAMA_DIR_NAME="llama-qwen4exp"
+            APPLY_PATCH=0
+            shift
+            ;;
         --backend) BACKEND="$2"; shift 2 ;;
         --cuda-arch) CUDA_ARCH="$2"; shift 2 ;;
         --cuda-host-compiler) CUDA_HOST_COMPILER="$2"; shift 2 ;;

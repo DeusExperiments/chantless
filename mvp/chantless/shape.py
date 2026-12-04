@@ -197,6 +197,11 @@ def trim(src: str, dst: str, keep: np.ndarray) -> None:
     assert (np.diff(keep) > 0).all()
     kvs = _kvs(h)
     kvd = {k: raw for k, _, raw in kvs}
+    if h.arch and f"{h.arch}.ple.ngram_size" in kvd:
+        raise ValueError(
+            f"{h.arch} uses hashed n-gram PLE ({h.arch}.ple.ngram_size); "
+            "Rule-P vocab renumbering would invalidate n-gram hashes."
+        )
     tokens = _strs(kvd["tokenizer.ggml.tokens"])
     V = len(tokens)
     new_id = np.full(V, -1, np.int64)
