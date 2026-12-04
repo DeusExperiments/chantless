@@ -91,6 +91,12 @@ def _apply_apprentice(gguf_in: str | Path, gguf_out: str | Path, app: dict) -> N
                     tname = f"blk.{il}.{suf}"
                     if tname in art.tensors:
                         row_zeros[tname] = dead
+                exp_up = f"blk.{il}.ffn_up_exps.weight"
+                exp_rows = int(art.tensors[exp_up]["dims"][1]) if exp_up in art.tensors else None
+                for suf in ("ffn_up_shexp.weight", "ffn_gate_shexp.weight"):
+                    tname = f"blk.{il}.{suf}"
+                    if tname in art.tensors and (exp_rows is None or int(art.tensors[tname]["dims"][1]) == exp_rows):
+                        row_zeros[tname] = dead
                 gu_name = f"blk.{il}.ffn_gate_up_exps.weight"
                 if gu_name in art.tensors:
                     half = int(art.tensors[gu_name]["dims"][1]) // 2

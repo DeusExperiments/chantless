@@ -915,6 +915,11 @@ def build_student(art: lattice.Artifact, config_dir: str | Path | None, train: l
         if train or latents:
             raise NotImplementedError("grid-level learning is not supported for inkling2/inkling2_loop; use learn_gates_seq")
         return _build_inkling2_student(art, kvs, arch, ggml_lib, device=device, frozen_bf16=frozen_bf16), {}
+    if arch == "qwen4exp":
+        if train or latents:
+            raise NotImplementedError("grid-level learning is not supported for qwen4exp; use learn_gates_seq")
+        from .qwen4_student import build_qwen4exp_student
+        return build_qwen4exp_student(art, kvs, ggml_lib, floats, device=device, frozen_bf16=frozen_bf16), {}
     if not config_dir:
         raise ValueError(f"config_dir is required to build student for architecture {arch!r}")
     config_dir = str(config_dir)
