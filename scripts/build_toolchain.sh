@@ -45,7 +45,7 @@ while [[ $# -gt 0 ]]; do
         --llama-dir-name) LLAMA_DIR_NAME="$2"; shift 2 ;;
         --no-patch) APPLY_PATCH=0; shift ;;
         --qwen4)
-            LLAMA_COMMIT="59b716523f1b"
+            LLAMA_COMMIT="59b716523f1ba73be12a9f0f51eb4c072b7fa523"
             LLAMA_DIR_NAME="llama-qwen4exp"
             APPLY_PATCH=0
             shift
