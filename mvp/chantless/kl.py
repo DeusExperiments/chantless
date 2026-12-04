@@ -32,7 +32,7 @@ class Renderer:
         enable_thinking: bool | None = None,
     ):
         from transformers import AutoTokenizer
-        self.tok = AutoTokenizer.from_pretrained(hf_dir)
+        self.tok = AutoTokenizer.from_pretrained(hf_dir, trust_remote_code=True)
         self.reasoning_effort = reasoning_effort
         self.enable_thinking = enable_thinking
         vocab = self.tok.get_vocab()
@@ -147,7 +147,15 @@ class Renderer:
                     pass
             if end is None:
                 raise RenderError(f"no turn-end token after assistant message {i}")
-            recs.append((seq[: end + 1], list(range(len(pre), end + 1))))
+            seq_cut = seq[: end + 1]
+            tgts = list(range(len(pre), end + 1))
+            # Exact causal prefix coalescing: when seq_cut extends the previous rendered turn bit-for-bit,
+            # causal attention guarantees identical logits at all earlier target positions in a single pass.
+            if recs and len(seq_cut) >= len(recs[-1][0]) and seq_cut[: len(recs[-1][0])] == recs[-1][0]:
+                prev_s, prev_g = recs[-1]
+                recs[-1] = (seq_cut, prev_g + [t for t in tgts if t not in prev_g])
+            else:
+                recs.append((seq_cut, tgts))
         if not recs:
             raise RenderError("no assistant targets")
         return recs
@@ -288,3 +296,13 @@ def traj_kl(tc: Toolchain, mode: str, model: str, trj: str, store: str, out: str
     run([tc.traj_kl, "--mode", mode, "-m", model, "--traj", trj, "--store", store, "--out", out, "--ubatch", str(ubatch),
          "--threads", str(threads), "-ctk", kv, "-ctv", kv], log, env=env)
     return json.loads(Path(out).read_text())
+
+
+def traj_kl_manifest(tc: Toolchain, base_model: str, trj: str, store: str, manifest: str | Path, log: str | None,
+                     gpu: str = "", ubatch: int = 2048, threads: int = 8, kv: str = "f16") -> None:
+    """Batch-score solo hot-swap probes with a single base model load via `traj-kl --probe-manifest`."""
+    Path(store).mkdir(parents=True, exist_ok=True)
+    env = dict(tc.env_for(gpu), OMP_NUM_THREADS=str(threads))
+    run([tc.traj_kl, "--mode", "kl", "-m", base_model, "--traj", trj, "--store", store,
+         "--probe-manifest", str(manifest), "--ubatch", str(ubatch), "--threads", str(threads),
+         "-ctk", kv, "-ctv", kv], log, env=env)

@@ -397,6 +397,57 @@ class SpliceProbeBuilder:
         exact_paths = {mask_key(_uniform_mask(tn)): (tn, tp) for tn, tp in tier_paths.items()}
         return cls(inner, tier_paths, cache_dir=cdir, exact_paths=exact_paths)
 
+    def hotswap_plan(self, m: dict) -> tuple[str, list[str], int, float, dict[str, str]] | None:
+        """Return `(tier_gguf_path, changed_tensors, est_file_bytes, est_bpw, fallbacks)` when `m`
+        differs from the base GGUF only by tensors drawn from a single cached tier; else `None`."""
+        if (
+            m.get("widths")
+            or m.get("experts")
+            or m.get("vocab_keep") is not None
+            or (m.get("apprentice") or {}).get("switches")
+            or (m.get("apprentice") or {}).get("levels")
+        ):
+            return None
+        maskmod.validate(m, self.inner.groups)
+        types, drop = maskmod.tensor_plan(m, self.inner.groups)
+        if drop:
+            return None
+        tiers_used: set[str] = set()
+        changed: list[str] = []
+        fallbacks: dict[str, str] = {}
+        bh = self.base_h
+        A = bh.alignment
+        ti_len = 0
+        off = 0
+        for bt in bh.tensors:
+            nm = bt["name"]
+            want_t = types.get(nm, "BF16")
+            if want_t != "BF16":
+                if want_t not in self.tier_map or nm not in self.tier_map[want_t]:
+                    return None
+                tiers_used.add(want_t)
+                if len(tiers_used) > 1:
+                    return None
+                st_t = self.tier_map[want_t][nm]
+                if st_t["type"] != want_t.upper():
+                    fallbacks[nm] = st_t["type"]
+                if st_t["ttype"] != bt["ttype"]:
+                    changed.append(nm)
+            else:
+                st_t = bt
+            nb_len = len(nm.encode())
+            ti_len += 8 + nb_len + 4 + 8 * len(st_t["dims"]) + 12
+            off = (off + st_t["n_bytes"] + A - 1) // A * A
+        if len(tiers_used) != 1:
+            return None
+        tier_name = next(iter(tiers_used))
+        # Exact GGUF file byte count: header + KV + tensor_info + alignment padding + aligned data
+        hdr_pos = 24 + (bh.kv_end - bh.kv_start) + ti_len
+        data_start = (hdr_pos + A - 1) // A * A
+        file_bytes = data_start + off
+        bpw = file_bytes * 8 / self.inner.source_params
+        return (str(self.tier_paths[tier_name]), changed, file_bytes, bpw, fallbacks)
+
     def build(self, m: dict, out: str | os.PathLike | None = None, keep_pruned: bool = False) -> BuildResult:
         if (
             m.get("widths")

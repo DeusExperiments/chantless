@@ -81,7 +81,7 @@ class ChatClient:
         self,
         messages: list[dict],
         seed: int,
-        max_tokens: int,
+        max_tokens: int | None = None,
         tools: list[dict] | None = None,
         chat_template_kwargs: dict | None = None,
         cache_prompt: bool | None = None,
@@ -111,8 +111,9 @@ class ChatClient:
             **{k: v for k, v in self.decoding.items() if k not in _DECODING_SKIP},
             "messages": messages,
             "seed": int(seed),
-            "max_tokens": int(max_tokens),
         }
+        if max_tokens is not None and int(max_tokens) > 0:
+            body["max_tokens"] = int(max_tokens)
         if self.model:
             body["model"] = self.model
         if ctk:

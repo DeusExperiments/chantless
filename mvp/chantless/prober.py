@@ -20,7 +20,7 @@ from pathlib import Path
 import numpy as np
 
 from . import kl, objectives
-from .builder import Builder, mask_key
+from .builder import Builder, SpliceProbeBuilder, mask_key
 from .runtime import Toolchain
 
 
@@ -192,8 +192,91 @@ class Prober:
         return res
 
     def probe_many(self, masks: list[dict], stores: list[str] | None = None, gate=None) -> list[ProbeResult]:
+        want = stores or [s.name for s in self.stores]
+        want_stores = [s for s in sorted(self.stores, key=lambda s: s.name != "general") if s.name in want]
+        if (
+            gate is None
+            and isinstance(self.builder, SpliceProbeBuilder)
+            and want_stores
+            and all(s.kind == "kl" for s in want_stores)
+            and len(masks) >= 2
+        ):
+            return self._probe_many_hotswap(masks, want_stores)
         with ThreadPoolExecutor(self.workers) as ex:
             return list(ex.map(lambda m: self.probe(m, stores, gate=gate), masks))
+
+    def _probe_many_hotswap(self, masks: list[dict], want_stores: list[Store]) -> list[ProbeResult]:
+        """Batch-score single-tier solo probes in VRAM (loads base model once per GPU per store)."""
+        results: list[ProbeResult | None] = [None] * len(masks)
+        hs_pending: dict[str, tuple[str, list[str], ProbeResult]] = {}
+        fallback_indices: list[int] = []
+        key_by_idx: list[str] = []
+
+        for idx, m in enumerate(masks):
+            key = mask_key(m)
+            key_by_idx.append(key)
+            cached = self.cache.get(key) or self._from_disk(key)
+            if cached and all(s.name in cached.kl for s in want_stores):
+                self.cache[key] = cached
+                results[idx] = cached
+                continue
+            plan = self.builder.hotswap_plan(m)
+            if plan is None:
+                fallback_indices.append(idx)
+                continue
+            tier_path, changed, fb, bpw, fallbacks = plan
+            res = cached or ProbeResult(key, fb, bpw, fallbacks=fallbacks)
+            if key not in hs_pending:
+                hs_pending[key] = (tier_path, changed, res)
+
+        if hs_pending:
+            gpus = list(self.tc.gpus) or [""]
+            for s in want_stores:
+                todo = [(k, tp, ch) for k, (tp, ch, res) in hs_pending.items() if s.name not in res.kl]
+                if not todo:
+                    continue
+                shards: list[list[tuple[str, str, list[str]]]] = [[] for _ in gpus]
+                for i, item in enumerate(todo):
+                    shards[i % len(gpus)].append(item)
+
+                def _run_shard(gi: int) -> None:
+                    items = shards[gi]
+                    if not items:
+                        return
+                    man = self.scratch / f"hotswap-{s.name}-g{gi}.tsv"
+                    lines = [f"{self.work / f'p-{k}-{s.name}.json'}\t{tp}\t{','.join(ch)}" for k, tp, ch in items]
+                    man.write_text("\n".join(lines) + "\n")
+                    try:
+                        kl.traj_kl_manifest(self.tc, self.builder.weights, s.trj, s.dir, man, self.log, gpu=gpus[gi])
+                    finally:
+                        man.unlink(missing_ok=True)
+
+                with ThreadPoolExecutor(max_workers=len(gpus)) as ex:
+                    list(ex.map(_run_shard, range(len(gpus))))
+
+                for k, _tp, _ch in todo:
+                    r = json.loads((self.work / f"p-{k}-{s.name}.json").read_text())
+                    res = hs_pending[k][2]
+                    res.kl[s.name], res.nll[s.name] = float(r["kl"]), float(r["nll_cand"])
+
+            self.builder.hits += len(hs_pending)
+            for k, (_tp, _ch, res) in hs_pending.items():
+                self.cache[k] = res
+                (self.work / f"p-{k}-meta.json").write_text(
+                    json.dumps({"bytes": res.bytes, "bpw": res.bpw, "fallbacks": res.fallbacks})
+                )
+
+        if fallback_indices:
+            want_names = [s.name for s in want_stores]
+            with ThreadPoolExecutor(self.workers) as ex:
+                fb_res = list(ex.map(lambda idx: self.probe(masks[idx], want_names), fallback_indices))
+            for idx, r in zip(fallback_indices, fb_res):
+                results[idx] = r
+
+        for idx, k in enumerate(key_by_idx):
+            if results[idx] is None:
+                results[idx] = hs_pending[k][2]
+        return results  # type: ignore[return-value]
 
     def invalidate(self) -> None:
         """Called when weights change (repair) or stores change; cached KL values become stale."""

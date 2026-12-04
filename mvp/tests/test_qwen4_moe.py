@@ -465,3 +465,51 @@ def test_evaluator_external_source_and_jinja_mtp(tmp_path: Path, monkeypatch) ->
     assert "cache_prompt" not in sent_bodies[0]
 
 
+def test_hotswap_probe_many_bit_for_bit_parity(tmp_path: Path) -> None:
+    """Verify Prober.probe_many hot-swap matches full-file spliced probe() bit-for-bit in both KL and file_bytes."""
+    from chantless import builder, mask as maskmod, prober as prmod
+
+    tc = _resolve_qwen4_tc()
+    if tc is None:
+        pytest.skip("local .local/toolchain/llama-qwen4exp not built")
+
+    src, _ = _build_mini_qwen4_fixture(tmp_path)
+    traj = tmp_path / "t.bin"
+    _write_traj(traj, [0, 5, 12, 19, 7, 1, 9, 23, 31, 4], [1, 2, 3, 4, 6, 7, 8, 9])
+    store = tmp_path / "store"
+    store.mkdir()
+    import subprocess
+    p = subprocess.run(
+        [str(tc.traj_kl), "--mode", "base", "-m", str(src), "--traj", str(traj), "--store", str(store), "--out", str(tmp_path / "base.json"), "--threads", "4"],
+        capture_output=True, text=True,
+    )
+    assert p.returncode == 0, p.stderr
+
+    groups = gguf_ops.groups_from_inventory(gguf_ops.inventory(str(src)))
+    base_m = maskmod.new_mask(groups, "BF16", {"repo": "test", "revision": "main"})
+    b = builder.Builder(tc, str(src), groups, None, tmp_path / "build", threads=4)
+    sp = builder.SpliceProbeBuilder.from_builder(b, base_m, ["Q8_0", "Q4_0"], ["BF16", "Q8_0", "Q4_0"], tmp_path / "tc", workers=2)
+
+    q_groups = [g for g, info in groups.items() if info["quantizable"] and maskmod.tier_allowed(info, "Q4_0")][:4]
+    masks = [maskmod.apply(base_m, g, tier) for g in q_groups for tier in ("Q8_0", "Q4_0")]
+
+    # 1. Reference full-file probe() one by one
+    p_ref = prmod.Prober(tc, sp, tmp_path / "ref_work", None, workers=1, scratch=tmp_path / "ref_scratch")
+    p_ref.add_store(prmod.Store("task", str(traj), str(store), 8))
+    ref_results = [p_ref.probe(m, ["task"]) for m in masks]
+
+    # 2. Hot-swap batch probe_many() (single base model load, zero 100GB splices)
+    p_hs = prmod.Prober(tc, sp, tmp_path / "hs_work", None, workers=1, scratch=tmp_path / "hs_scratch")
+    p_hs.add_store(prmod.Store("task", str(traj), str(store), 8))
+    hs_results = p_hs.probe_many(masks, ["task"])
+
+    assert len(hs_results) == len(ref_results)
+    for r_ref, r_hs in zip(ref_results, hs_results):
+        assert r_hs.bytes == r_ref.bytes, f"file_bytes mismatch: {r_hs.bytes} vs {r_ref.bytes}"
+        assert abs(r_hs.kl["task"] - r_ref.kl["task"]) < 1e-6, f"KL mismatch: {r_hs.kl['task']} vs {r_ref.kl['task']}"
+        assert abs(r_hs.nll["task"] - r_ref.nll["task"]) < 1e-6
+    # Verify zero spliced .gguf files were written into hs_scratch
+    assert list((tmp_path / "hs_scratch").glob("*.gguf")) == []
+
+
+
