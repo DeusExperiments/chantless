@@ -210,6 +210,7 @@ class LearnerConfig(StrictModel):
     reprobe_after_screen: bool = False
     max_moves: int = Field(default=200, ge=0)
     target_bytes: int | None = Field(default=None, ge=1)
+    target_core_bytes: int | None = Field(default=None, ge=1)
     feedback: bool = True
     feedback_tasks: int = Field(default=200, ge=0)
     implicate_share: float = 0.2
@@ -222,6 +223,8 @@ class LearnerConfig(StrictModel):
     oneshot_objective: str | None = None
     oneshot_tiers: list[str] | None = None
     group_tiers: dict[str, list[str]] | None = None
+    pin_groups: dict[str, str] | None = None
+    pin_tensors: dict[str, str] | None = None
     respect_floors: bool = True
     allow_drop: bool = True
     enforce_general_cap: bool = True
@@ -258,6 +261,23 @@ class LearnerConfig(StrictModel):
                     if t not in VALID_GGML_TYPES:
                         raise ValueError(f"unknown tier in group_tiers[{g!r}]: {t!r}")
         return v
+
+    @field_validator("pin_groups", "pin_tensors")
+    @classmethod
+    def _check_pin_map(cls, v: dict[str, str] | None, info: Any) -> dict[str, str] | None:
+        if v is not None:
+            for k, t in v.items():
+                if not k or not k.strip():
+                    raise ValueError(f"{info.field_name} keys must be non-empty")
+                if t not in VALID_GGML_TYPES:
+                    raise ValueError(f"unknown tier in {info.field_name}[{k!r}]: {t!r}")
+        return v
+
+    @model_validator(mode="after")
+    def _check_target_budget_exclusive(self) -> "LearnerConfig":
+        if self.target_bytes is not None and self.target_core_bytes is not None:
+            raise ValueError("specify only one of learner.target_bytes or learner.target_core_bytes, not both")
+        return self
 
     @field_validator("vocab_k", mode="before")
     @classmethod
@@ -426,8 +446,8 @@ class ExtractConfig(StrictModel):
                 bad = [t for t in tiers if t not in ladder_set]
                 if bad:
                     raise ValueError(f"learner.group_tiers[{g!r}] contains tiers not in ladder {self.ladder}: {bad}")
-        if self.learner.algo == "oneshot" and self.learner.target_bytes is None:
-            raise ValueError("learner.target_bytes is required when learner.algo == 'oneshot'")
+        if self.learner.algo == "oneshot" and self.learner.target_bytes is None and self.learner.target_core_bytes is None:
+            raise ValueError("learner.target_bytes or learner.target_core_bytes is required when learner.algo == 'oneshot'")
         for field in ("allow_drop", "enforce_general_cap"):
             in_s = field in self.sanity.model_fields_set
             in_l = field in self.learner.model_fields_set

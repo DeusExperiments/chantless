@@ -336,3 +336,59 @@ def test_qwen4exp_student_parity_switches_and_var_widths(tmp_path: Path):
     assert p3.returncode == 0, p3.stderr + p3.stdout
     vw_res = json.loads((tmp_path / "vw.json").read_text())
     assert vw_res["n_tgt"] == len(tgts) and np.isfinite(vw_res["kl"])
+
+
+def test_qwen4_pin_groups_tensors_and_target_core_bytes(tmp_path: Path) -> None:
+    from chantless import config as cfgmod, oneshot, pipeline
+
+    # 1. LearnerConfig validation: target_core_bytes + pin_groups + pin_tensors
+    lc = cfgmod.LearnerConfig(
+        algo="oneshot",
+        target_core_bytes=11_200_000_000,
+        pin_groups={"per_layer_token_embd": "IQ4_NL"},
+        pin_tensors={"*.indexer.*_proj.weight": "BF16", "*_shexp.weight": "Q6_K"},
+    )
+    assert lc.target_core_bytes == 11_200_000_000
+    with pytest.raises(ValueError, match="only one of learner.target_bytes or learner.target_core_bytes"):
+        cfgmod.LearnerConfig(algo="oneshot", target_bytes=20_000_000_000, target_core_bytes=10_000_000_000)
+
+    # 2. Mini fixture auto-pin lazy PLE + glob tensor expansion + exact lazy_group_bytes
+    src, _dims = _build_mini_qwen4_fixture(tmp_path)
+    groups, _ = gguf_ops.adapter_from_gguf(src)
+    pg = pipeline.resolve_pinned_groups(groups)
+    assert "per_layer_token_embd" in pg and pg["per_layer_token_embd"] in ("IQ4_NL", "BF16")
+    with pytest.raises(ValueError, match="not allowed"):
+        pipeline.resolve_pinned_groups(groups, {"per_layer_token_embd": "Q4_K"})
+
+    pt = pipeline.resolve_pinned_tensors(groups, {
+        "*.indexer.*_proj.weight": "BF16",
+        "blk.1.ple_*.weight": "BF16",
+        "*_shexp.weight": "Q6_K",
+        "*.ssm_beta_alpha.weight": "Q8_0",
+    })
+    assert "blk.3.indexer.q_proj.weight" in pt and pt["blk.3.indexer.q_proj.weight"] == "BF16"
+    assert "blk.1.ple_key.weight" in pt and pt["blk.1.ple_key.weight"] == "BF16"
+    assert "blk.0.ffn_gate_shexp.weight" in pt and pt["blk.0.ffn_gate_shexp.weight"] == "Q6_K"
+    assert "blk.0.ssm_beta_alpha.weight" in pt and pt["blk.0.ssm_beta_alpha.weight"] == "Q8_0"
+
+    bm = oneshot.ByteModel(str(src), groups)
+    lb = pipeline.lazy_group_bytes(bm, groups, pg)
+    assert lb > 0
+
+    # 3. If real Qwen4-35B-A3B header is cached locally, verify exact 11.52 GB lazy PLE & 172 pinned tensors
+    real_hdr = Path(".local/qwen4-headers/Qwen4-35B-A3B-BF16.hdr.gguf")
+    if real_hdr.exists():
+        rgroups, _ = gguf_ops.adapter_from_gguf(real_hdr)
+        rpg = pipeline.resolve_pinned_groups(rgroups)
+        assert rpg == {"per_layer_token_embd": "IQ4_NL"}
+        rpt = pipeline.resolve_pinned_tensors(rgroups, {
+            "*.indexer.*_proj.weight": "BF16",
+            "blk.1.ple_*.weight": "BF16",
+            "*_shexp.weight": "Q6_K",
+            "*.ssm_beta_alpha.weight": "Q8_0",
+        })
+        assert len(rpt) == 20 + 2 + 120 + 30
+        rbm = oneshot.ByteModel(str(real_hdr), rgroups)
+        rlb = pipeline.lazy_group_bytes(rbm, rgroups, rpg)
+        assert 11_400_000_000 <= rlb <= 11_650_000_000, f"unexpected PLE lazy bytes: {rlb}"
+

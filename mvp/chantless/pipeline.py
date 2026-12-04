@@ -6,6 +6,7 @@ The exam split is unreadable before the exam phase (SplitGuard). Nothing from th
 from __future__ import annotations
 
 import hashlib
+import fnmatch
 import json
 import math
 import random
@@ -358,8 +359,27 @@ class Run:
             if not g.startswith("_"):
                 info["imatrix_ok"] = all(n in names for n in info["quantizable"])
 
+    def _pinned_groups(self) -> dict[str, str]:
+        lc = (self.cfg.get("learner") or {}) if hasattr(self, "cfg") and self.cfg else {}
+        return resolve_pinned_groups(self.groups, lc.get("pin_groups"))
+
+    def _pinned_tensors(self) -> dict[str, str]:
+        lc = (self.cfg.get("learner") or {}) if hasattr(self, "cfg") and self.cfg else {}
+        return resolve_pinned_tensors(self.groups, lc.get("pin_tensors"))
+
     def uniform_mask(self, base, tier):
-        return {**base, "groups": {g: {"tier": mk.clip(self.groups[g], tier, self.ladder)} for g in base["groups"]}}
+        pg = self._pinned_groups()
+        pt = self._pinned_tensors()
+        out = {
+            **base,
+            "groups": {
+                g: {"tier": pg[g] if g in pg else mk.clip(self.groups[g], tier, self.ladder)}
+                for g in base["groups"]
+            },
+        }
+        if pt:
+            out["tensors"] = {**(base.get("tensors") or {}), **pt}
+        return out
 
     # ------------------------------------------------------------------ helpers
     def _sample_split(self, split: str, n: int, rng: random.Random | None = None) -> list:
@@ -718,13 +738,21 @@ class Run:
         allow_drop = _reconciled_flag(self.cfg, "allow_drop", True)
         P = self.make_prober(self.probe_src, "sanity")
         src_bytes = gguf_ops.file_bytes(self.probe_src)
+        pin_groups = self._pinned_groups()
+        pin_tensors = self._pinned_tensors()
         base = mk.new_mask(self.groups, "BF16", self._source_pin(), self.mode)
+        for pg_name, pg_tier in pin_groups.items():
+            base["groups"][pg_name]["tier"] = pg_tier
+        if pin_tensors:
+            base["tensors"] = {**(base.get("tensors") or {}), **pin_tensors}
         uniform = {}
         um = {t: self.uniform_mask(base, t) for t in self.ladder[1:]}
 
         solo, masks, keys = {}, [], []
         tiers_all = sc.get("solo_tiers") or self.ladder[1:]
         for g in base["groups"]:
+            if g in pin_groups:
+                continue
             for t in [x for x in tiers_all if mk.tier_allowed(self.groups[g], x)] + (["drop"] if (self.groups[g]["droppable"] and allow_drop) else []):
                 masks.append(mk.apply(base, g, t))
                 keys.append((g, t))
@@ -830,7 +858,13 @@ class Run:
                   sanity.floors_from_solo(solo, uniform, self.ladder, ff, key=fkey))
         start_tier = self.cfg.get("start_tier") or ("Q4_K" if "Q4_K" in self.ladder else self.ladder[-1])
         init = mk.new_mask(self.groups, start_tier, self._source_pin(), self.mode)
+        for pg_name, pg_tier in pin_groups.items():
+            init["groups"][pg_name]["tier"] = pg_tier
+        if pin_tensors:
+            init["tensors"] = {**(init.get("tensors") or {}), **pin_tensors}
         for g, f in floors.items():
+            if g in pin_groups:
+                continue
             init["floors"][g] = {"min_tier": f["min_tier"], "drop_ok": f["drop_ok"]}
             if mk.rank(init["groups"][g]["tier"]) > mk.rank(f["min_tier"]):
                 init["groups"][g]["tier"] = f["min_tier"]
@@ -1268,11 +1302,27 @@ class Run:
 
         default_tiers = lc.get("oneshot_tiers", self.ladder[1:] if is_kl_mode else ["Q8_0", "Q4_K", "IQ2_XS", "IQ1_S"])
         group_tier_overrides = lc.get("group_tiers", {})
+        pin_groups = self._pinned_groups()
+        pin_tensors = self._pinned_tensors()
+        if pin_groups:
+            for pg_name, pg_tier in pin_groups.items():
+                base["groups"][pg_name]["tier"] = pg_tier
+        if pin_tensors:
+            base["tensors"] = {**(base.get("tensors") or {}), **pin_tensors}
         respect_floors = lc.get("respect_floors", False)
         floors = init.get("floors", {}) if respect_floors else {}
         allowed_tiers: dict[str, list[str]] = {}
         warned_unprobed_q8 = False
+        zero_shift = np.zeros(sum(len(u[3]) for u in used), dtype=np.float64)
+        gen_zero_shift = np.zeros(len(gen_used[0][3]), dtype=np.float64) if gen_used else np.zeros(0, dtype=np.float64)
         for g in base["groups"]:
+            if g in pin_groups:
+                ptier = pin_groups[g]
+                allowed_tiers[g] = [ptier]
+                solo[(g, ptier)] = zero_shift
+                if gen_used:
+                    gen_solo[(g, ptier)] = gen_zero_shift
+                continue
             cand_t = group_tier_overrides.get(g, default_tiers)
             fl = floors.get(g)
             max_idx = self.ladder.index(fl["min_tier"]) if fl and fl.get("min_tier") in self.ladder else len(self.ladder)
@@ -1431,9 +1481,14 @@ class Run:
         sur_cls = oneshot.FidelitySurrogate if use_fid else oneshot.Surrogate
         ext = "json" if is_kl_mode else "npy"
         want_stores = (["general"] if gen_used else []) + [name for name, _, _, _ in used]
-        if lc.get("target_bytes") is None:
-            raise ValueError("learner.target_bytes is required when learner.algo == 'oneshot'")
-        budget, target = lc["target_bytes"], lc["target_bytes"]
+        if lc.get("target_bytes") is not None:
+            budget = target = int(lc["target_bytes"])
+        elif lc.get("target_core_bytes") is not None:
+            lazy_b = lazy_group_bytes(bm, self.groups, pin_groups)
+            budget = target = int(lc["target_core_bytes"]) + lazy_b
+            self.log(f"oneshot: target_core_bytes={lc['target_core_bytes']} + lazy_bytes={lazy_b} -> total target={target}")
+        else:
+            raise ValueError("learner.target_bytes or learner.target_core_bytes is required when learner.algo == 'oneshot'")
         full_vocab_n = vocabmod.read_tokenizer(self.src)["vocab_size"] if keep_vocab is not None else 0
 
         orig_builder = P.builder
@@ -1631,6 +1686,8 @@ class Run:
                 sol = first_sol if attempt == 0 else oneshot.solve(sur, options, cost, budget, hdr, log=self.log, guard_fn=guard_fn)
                 tiers_of, widths_of = oneshot.unpack_solution(sol)
                 m = mk.upgrade_v2({**init, "groups": {g: {"tier": t} for g, t in tiers_of.items()}, "floors": {}})
+                if pin_tensors:
+                    m["tensors"] = {**(m.get("tensors") or {}), **pin_tensors}
                 m["dead_tensors"] = list(self.dead_tensors)
                 m["widths"] = {str(il): mk.pack_bitmap(neuron_order[il][:w], n_ff0[il]) for il, w in sorted(widths_of.items()) if w < n_ff0[il]}
                 if kept_exp:
@@ -2020,6 +2077,55 @@ def _reconciled_flag(cfg: dict, field: str, default: bool = True, lc_override: d
     if in_l:
         return bool(lc[field])
     return default
+
+
+def resolve_pinned_groups(groups: dict[str, dict], cfg_pins: dict[str, str] | None = None) -> dict[str, str]:
+    """Return `{group_name: tier}` pins, auto-pinning `lazy: True` groups (e.g. PLE) to `IQ4_NL`."""
+    pins: dict[str, str] = {}
+    for g, info in groups.items():
+        if g.startswith("_"):
+            continue
+        if info.get("lazy"):
+            pins[g] = "IQ4_NL" if mk.tier_allowed(info, "IQ4_NL") else "BF16"
+    for g, t in (cfg_pins or {}).items():
+        if g not in groups or g.startswith("_"):
+            raise ValueError(f"learner.pin_groups references unknown group {g!r}")
+        if not mk.tier_allowed(groups[g], t):
+            raise ValueError(f"learner.pin_groups[{g!r}]={t!r} is not allowed for this group")
+        pins[g] = t
+    return pins
+
+
+def resolve_pinned_tensors(groups: dict[str, dict], cfg_pins: dict[str, str] | None = None) -> dict[str, str]:
+    """Expand exact names or `fnmatch` glob patterns in `learner.pin_tensors` against quantizable tensors."""
+    if not cfg_pins:
+        return {}
+    all_q = [n for g, info in groups.items() if not g.startswith("_") for n in info.get("quantizable", ())]
+    out: dict[str, str] = {}
+    for pat, tier in cfg_pins.items():
+        matched = [n for n in all_q if n == pat or fnmatch.fnmatch(n, pat)]
+        if not matched:
+            raise ValueError(f"learner.pin_tensors pattern {pat!r} matched no quantizable tensors")
+        for n in matched:
+            out[n] = tier
+    return out
+
+
+def lazy_group_bytes(bm: Any, groups: dict[str, dict], pin_groups: dict[str, str]) -> int:
+    """Exact byte footprint of all `lazy: True` groups under their pinned tiers."""
+    from . import oneshot
+    total = 0
+    for g, info in groups.items():
+        if g.startswith("_") or not info.get("lazy"):
+            continue
+        tier = pin_groups.get(g, "IQ4_NL")
+        for n in info.get("quantizable", ()):
+            if n in bm.inv:
+                total += oneshot.tensor_bytes(bm.inv[n]["dims"], tier)
+        for n in info.get("fixed", ()):
+            if n in bm.inv:
+                total += oneshot.tensor_bytes(bm.inv[n]["dims"], bm.inv[n]["type"])
+    return total
 
 
 def bmod_bpw(nbytes: int, params: int) -> float:
