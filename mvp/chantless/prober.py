@@ -206,9 +206,9 @@ class Prober:
             return list(ex.map(lambda m: self.probe(m, stores, gate=gate), masks))
 
     def _probe_many_hotswap(self, masks: list[dict], want_stores: list[Store]) -> list[ProbeResult]:
-        """Batch-score single-tier solo probes in VRAM (loads base model once per GPU per store)."""
+        """Batch-score quant-tier probes in VRAM (loads base model once per GPU per store)."""
         results: list[ProbeResult | None] = [None] * len(masks)
-        hs_pending: dict[str, tuple[str, list[str], ProbeResult]] = {}
+        hs_pending: dict[str, tuple[dict[str, list[str]], ProbeResult]] = {}
         fallback_indices: list[int] = []
         key_by_idx: list[str] = []
 
@@ -224,18 +224,18 @@ class Prober:
             if plan is None:
                 fallback_indices.append(idx)
                 continue
-            tier_path, changed, fb, bpw, fallbacks = plan
+            by_tier, fb, bpw, fallbacks = plan
             res = cached or ProbeResult(key, fb, bpw, fallbacks=fallbacks)
             if key not in hs_pending:
-                hs_pending[key] = (tier_path, changed, res)
+                hs_pending[key] = (by_tier, res)
 
         if hs_pending:
             gpus = list(self.tc.gpus) or [""]
             for s in want_stores:
-                todo = [(k, tp, ch) for k, (tp, ch, res) in hs_pending.items() if s.name not in res.kl]
+                todo = [(k, bt) for k, (bt, res) in hs_pending.items() if s.name not in res.kl]
                 if not todo:
                     continue
-                shards: list[list[tuple[str, str, list[str]]]] = [[] for _ in gpus]
+                shards: list[list[tuple[str, dict[str, list[str]]]]] = [[] for _ in gpus]
                 for i, item in enumerate(todo):
                     shards[i % len(gpus)].append(item)
 
@@ -244,7 +244,10 @@ class Prober:
                     if not items:
                         return
                     man = self.scratch / f"hotswap-{s.name}-g{gi}.tsv"
-                    lines = [f"{self.work / f'p-{k}-{s.name}.json'}\t{tp}\t{','.join(ch)}" for k, tp, ch in items]
+                    lines = []
+                    for k, bt in items:
+                        spec = ";".join(f"{tp}|{','.join(nms)}" for tp, nms in bt.items() if nms)
+                        lines.append(f"{self.work / f'p-{k}-{s.name}.json'}\t{spec}")
                     man.write_text("\n".join(lines) + "\n")
                     try:
                         kl.traj_kl_manifest(self.tc, self.builder.weights, s.trj, s.dir, man, self.log, gpu=gpus[gi])
@@ -254,13 +257,13 @@ class Prober:
                 with ThreadPoolExecutor(max_workers=len(gpus)) as ex:
                     list(ex.map(_run_shard, range(len(gpus))))
 
-                for k, _tp, _ch in todo:
+                for k, _bt in todo:
                     r = json.loads((self.work / f"p-{k}-{s.name}.json").read_text())
-                    res = hs_pending[k][2]
+                    res = hs_pending[k][1]
                     res.kl[s.name], res.nll[s.name] = float(r["kl"]), float(r["nll_cand"])
 
             self.builder.hits += len(hs_pending)
-            for k, (_tp, _ch, res) in hs_pending.items():
+            for k, (_bt, res) in hs_pending.items():
                 self.cache[k] = res
                 (self.work / f"p-{k}-meta.json").write_text(
                     json.dumps({"bytes": res.bytes, "bpw": res.bpw, "fallbacks": res.fallbacks})
@@ -275,7 +278,7 @@ class Prober:
 
         for idx, k in enumerate(key_by_idx):
             if results[idx] is None:
-                results[idx] = hs_pending[k][2]
+                results[idx] = hs_pending[k][1]
         return results  # type: ignore[return-value]
 
     def invalidate(self) -> None:

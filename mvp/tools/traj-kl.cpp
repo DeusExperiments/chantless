@@ -266,8 +266,8 @@ static void restore_tensor(const SavedTensor & s) {
 
 struct ProbeSpec {
     std::string out_path;
-    std::string tier_path;
-    std::vector<std::string> tensors;
+    // list of (tier_gguf_path, tensor_name) pairs — supports single-tier AND multi-tier (e.g. pinned base + probe group)
+    std::vector<std::pair<std::string, std::string>> swaps;
 };
 
 static std::vector<ProbeSpec> read_probe_manifest(const std::string & path) {
@@ -278,16 +278,36 @@ static std::vector<ProbeSpec> read_probe_manifest(const std::string & path) {
     while (std::getline(in, line)) {
         if (line.empty() || line[0] == '#') continue;
         const size_t t1 = line.find('\t');
-        const size_t t2 = (t1 == std::string::npos) ? std::string::npos : line.find('\t', t1 + 1);
-        if (t1 == std::string::npos || t2 == std::string::npos) die("bad probe manifest line (expected 3 tab-separated fields)");
+        if (t1 == std::string::npos) die("bad probe manifest line (missing tab)");
         ProbeSpec p;
         p.out_path = line.substr(0, t1);
-        p.tier_path = line.substr(t1 + 1, t2 - t1 - 1);
-        std::string names = line.substr(t2 + 1);
-        std::stringstream ss(names);
-        std::string tok;
-        while (std::getline(ss, tok, ',')) {
-            if (!tok.empty()) p.tensors.push_back(tok);
+        const size_t t2 = line.find('\t', t1 + 1);
+        if (t2 != std::string::npos) {
+            // Legacy 3-column single-tier format: out_path \t tier_path \t t1,t2,...
+            std::string tier_path = line.substr(t1 + 1, t2 - t1 - 1);
+            std::string names = line.substr(t2 + 1);
+            std::stringstream ss(names);
+            std::string tok;
+            while (std::getline(ss, tok, ',')) {
+                if (!tok.empty()) p.swaps.emplace_back(tier_path, tok);
+            }
+        } else {
+            // Multi-tier 2-column format: out_path \t tier_path1|t1,t2;tier_path2|t3,...
+            std::string groups = line.substr(t1 + 1);
+            std::stringstream gss(groups);
+            std::string seg;
+            while (std::getline(gss, seg, ';')) {
+                if (seg.empty()) continue;
+                const size_t bar = seg.find('|');
+                if (bar == std::string::npos) die("bad multi-tier probe segment (missing '|')");
+                std::string tier_path = seg.substr(0, bar);
+                std::string names = seg.substr(bar + 1);
+                std::stringstream nss(names);
+                std::string tok;
+                while (std::getline(nss, tok, ',')) {
+                    if (!tok.empty()) p.swaps.emplace_back(tier_path, tok);
+                }
+            }
         }
         out.push_back(std::move(p));
     }
@@ -502,15 +522,17 @@ int main(int argc, char ** argv) {
         const auto t_batch0 = std::chrono::steady_clock::now();
         for (size_t pi = 0; pi < probes.size(); ++pi) {
             const auto & pr = probes[pi];
-            auto & tier_ptr = tiers[pr.tier_path];
-            if (!tier_ptr) {
-                tier_ptr = std::make_unique<MappedTier>();
-                if (!tier_ptr->open(pr.tier_path)) die(("cannot mmap tier gguf: " + pr.tier_path).c_str());
-            }
             const auto tp0 = std::chrono::steady_clock::now();
             std::vector<SavedTensor> saved;
-            saved.reserve(pr.tensors.size());
-            for (const auto & tname : pr.tensors) {
+            saved.reserve(pr.swaps.size());
+            for (const auto & sw : pr.swaps) {
+                const std::string & tier_path = sw.first;
+                const std::string & tname = sw.second;
+                auto & tier_ptr = tiers[tier_path];
+                if (!tier_ptr) {
+                    tier_ptr = std::make_unique<MappedTier>();
+                    if (!tier_ptr->open(tier_path)) die(("cannot mmap tier gguf: " + tier_path).c_str());
+                }
                 auto it = live_tensors.find(tname);
                 if (it == live_tensors.end() || !it->second) {
                     die(("hot-swap: live tensor not found in base model: " + tname).c_str());
@@ -528,7 +550,7 @@ int main(int argc, char ** argv) {
             const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - tp0).count();
             const double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_batch0).count();
             fprintf(stderr, "probe %zu/%zu: swapped=%zu dt=%.2fs elapsed=%.1fs out=%s\n",
-                    pi + 1, probes.size(), pr.tensors.size(), dt, el, pr.out_path.c_str());
+                    pi + 1, probes.size(), pr.swaps.size(), dt, el, pr.out_path.c_str());
         }
     }
 
