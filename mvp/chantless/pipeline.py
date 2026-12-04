@@ -831,19 +831,36 @@ class Run:
                 if not math.isfinite(sk) or not math.isfinite(rf) or sk > max(1e-6, 0.05 * rf):
                     raise RuntimeError(f"measurement floor too high for {name}: self-KL {selfkl[name]} > 5% of uniform {ft} KL {ref}")
             self.log(f"sanity: {len(masks)} solo probes")
+            # P0-3: when pins are active, also probe pinned `base` once in the same hot-swap batch
+            # so `_search_oneshot` can subtract the pinned-base KL floor accurately without rebuilding `base`.
+            probe_base = bool(pin_groups or pin_tensors)
+            run_masks = ([base] + masks) if probe_base else masks
 
             if task_tiers and set(want_solo) == {"general", "task"}:
                 full_i = [i for i, (_g, t) in enumerate(keys) if t in task_tiers]
                 gen_i = [i for i, (_g, t) in enumerate(keys) if t not in task_tiers]
                 res_map = {}
-                for i, r in zip(full_i, P.probe_many([masks[i] for i in full_i], ["general", "task"])):
+                full_masks = ([base] if probe_base else []) + [masks[i] for i in full_i]
+                full_res = P.probe_many(full_masks, ["general", "task"])
+                if probe_base:
+                    full_res = full_res[1:]
+                for i, r in zip(full_i, full_res):
                     res_map[i] = r
                 for i, r in zip(gen_i, P.probe_many([masks[i] for i in gen_i], ["general"])):
                     res_map[i] = r
                 solo_results = [res_map[i] for i in range(len(keys))]
             else:
-                solo_results = P.probe_many(masks, want_solo)
-        finally:
+                all_res = P.probe_many(run_masks, want_solo)
+                solo_results = all_res[1:] if probe_base else all_res
+        except Exception:
+            if splice_b is not None:
+                # P1-1: preserve NVMe tier_cache across crashes/interrupts; only close mmap handles.
+                splice_b.base_h.close()
+                for _h in splice_b.tier_h.values():
+                    _h.close()
+                P.builder = splice_b.inner
+            raise
+        else:
             if splice_b is not None:
                 self.log(
                     f"sanity: splice_cache hits={splice_b.hits} fallbacks={splice_b.fallbacks} "
@@ -1202,19 +1219,26 @@ class Run:
         if (self.cfg.get("repair") or {}).get("enabled"):
             final_weights, lineage, S.mask = self._repair(S.mask, P)
         cand_mask = S.mask
+        # P0-5: always persist candidate mask before final gate so a small-pool gate miss never destroys it.
+        write_json(self.dir / "oneshot_candidate_mask.json", cand_mask)
         sel_mask = cand_mask
+        q_threads = int((self.cfg.get("probe") or {}).get("quantize_threads", 8))
         if last_gate is None or bmod.mask_key(last_gate) != bmod.mask_key(cand_mask) or lineage:
-            gb = bmod.Builder(self.tc, final_weights, self.groups, str(self.dir / "proxy" / "imatrix.gguf"), self.scratch / "build" / "final-gate")
+            gb = bmod.Builder(self.tc, final_weights, self.groups, str(self.dir / "proxy" / "imatrix.gguf"),
+                              self.scratch / "build" / "final-gate", threads=q_threads)
             g = self.gate(gb.build(cand_mask, self.scratch / "build" / "final-gate.gguf").path, "final")
             gated = g["pass"]
             if not g["pass"]:
-                sel_mask = last_gate or init
-                final_weights, lineage = self.src, []   # the gated incumbent was built from the source weights
-                gated = last_gate is not None
-                if last_gate is not None:
-                    self.log("final gate failed; reverting to last gate-passing mask")
+                if (self.cfg.get("learner") or {}).get("algo") == "oneshot" and bool((self.cfg.get("stats") or {}).get("allow_small_pool")):
+                    self.log("final gate missed under allow_small_pool=true; keeping oneshot candidate mask with gate_on_record=False")
                 else:
-                    self.log("final gate failed with no prior passing gate; falling back to initial sanity mask")
+                    sel_mask = last_gate or init
+                    final_weights, lineage = self.src, []   # the gated incumbent was built from the source weights
+                    gated = last_gate is not None
+                    if last_gate is not None:
+                        self.log("final gate failed; reverting to last gate-passing mask")
+                    else:
+                        self.log("final gate failed with no prior passing gate; falling back to initial sanity mask")
         else:
             gated = True
         sel_mask["weights"] = {"lineage": lineage, "path": final_weights if lineage else None}
@@ -1255,10 +1279,19 @@ class Run:
                 return None
             return oneshot.extract_traj_kl(read_json(fp), self.mode)
 
+        # P0-1: apply pin_groups & pin_tensors BEFORE looking up sanity solo receipts!
+        pin_groups = self._pinned_groups()
+        pin_tensors = self._pinned_tensors()
+        if pin_groups:
+            for pg_name, pg_tier in pin_groups.items():
+                base["groups"][pg_name]["tier"] = pg_tier
+        if pin_tensors:
+            base["tensors"] = {**(base.get("tensors") or {}), **pin_tensors}
+
         solo, used = {}, []
         for s in task_stores:
             first_probes = [
-                (g, t) for g in base["groups"]
+                (g, t) for g in base["groups"] if g not in pin_groups
                 for t in [x for x in tiers if mk.tier_allowed(self.groups[g], x)][:1]
             ]
             if not is_kl_mode:
@@ -1296,6 +1329,8 @@ class Run:
         gen_used = []
         if use_gen_guard:
             for g in base["groups"]:
+                if g in pin_groups:
+                    continue
                 for t in [x for x in tiers if mk.tier_allowed(self.groups[g], x)][:1]:
                     fp = _find_probe(f"p-{bmod.mask_key(mk.apply(base, g, t))}-general.json")
                     if fp is not None:
@@ -1307,15 +1342,27 @@ class Run:
 
         default_tiers = lc.get("oneshot_tiers", self.ladder[1:] if is_kl_mode else ["Q8_0", "Q4_K", "IQ2_XS", "IQ1_S"])
         group_tier_overrides = lc.get("group_tiers", {})
-        pin_groups = self._pinned_groups()
-        pin_tensors = self._pinned_tensors()
-        if pin_groups:
-            for pg_name, pg_tier in pin_groups.items():
-                base["groups"][pg_name]["tier"] = pg_tier
-        if pin_tensors:
-            base["tensors"] = {**(base.get("tensors") or {}), **pin_tensors}
         respect_floors = lc.get("respect_floors", False)
         floors = init.get("floors", {}) if respect_floors else {}
+
+        # P0-3: when pins are active, subtract pinned-base vector so solo[(g, t)] measures true marginal delta!
+        base_ref_by_store: dict[str, np.ndarray] = {}
+        gen_base_ref: np.ndarray | None = None
+        if pin_groups or pin_tensors:
+            bkey = bmod.mask_key(base)
+            want_b = ([name for name, _, _, _ in used]) + (["general"] if gen_used else [])
+            if any(_find_probe(f"p-{bkey}-{sn}.{'json' if is_kl_mode else 'npy'}") is None for sn in want_b):
+                self.log("oneshot: probing pinned base mask once for exact marginal solo deltas")
+                P.probe(base, want_b)
+            for name, _, _, src in used:
+                got_b = _load_vec(bkey, name, src)
+                if got_b is not None:
+                    base_ref_by_store[name] = got_b[0]
+            if gen_used:
+                fgb = _find_probe(f"p-{bkey}-general.json")
+                if fgb is not None:
+                    gen_base_ref = oneshot.extract_traj_kl(read_json(fgb), "preserve")[0]
+
         allowed_tiers: dict[str, list[str]] = {}
         warned_unprobed_q8 = False
         zero_shift = np.zeros(sum(len(u[3]) for u in used), dtype=np.float64)
@@ -1339,7 +1386,8 @@ class Run:
                 for name, _, _, src in used:
                     got = _load_vec(key_gt, name, src)
                     if got is not None:
-                        shifts.append(got[0] - src)
+                        ref_v = base_ref_by_store.get(name, src)
+                        shifts.append(got[0] - ref_v)
                 if len(shifts) == len(used):
                     solo[(g, t)] = np.concatenate(shifts)
                     allowed_tiers[g].append(t)
@@ -1347,7 +1395,7 @@ class Run:
                         fg = _find_probe(f"p-{key_gt}-general.json")
                         if fg is not None:
                             cg, sg, _ = oneshot.extract_traj_kl(read_json(fg), "preserve")
-                            gen_solo[(g, t)] = cg - sg
+                            gen_solo[(g, t)] = cg - (gen_base_ref if gen_base_ref is not None else sg)
                 elif t == "BF16":
                     allowed_tiers[g].append(t)
                 elif t == "Q8_0" and not warned_unprobed_q8:
@@ -1360,7 +1408,8 @@ class Run:
                 for name, _, _, src in used:
                     got = _load_vec(key_dr, name, src)
                     if got is not None:
-                        shifts.append(got[0] - src)
+                        ref_v = base_ref_by_store.get(name, src)
+                        shifts.append(got[0] - ref_v)
                 if len(shifts) == len(used):
                     solo[(g, "drop")] = np.concatenate(shifts)
                     if gen_used:
@@ -1504,9 +1553,25 @@ class Run:
             best_k = None
             for K in cand_ks:
                 kept_exp = {il: np.sort(exp_order[il][:K]) for il in moe_layers} if (use_experts and moe_layers and K < n_expert) else {}
+                # P1-2: skip mathematically infeasible K before paying for a 100 GB slice + quantize + probe.
+                if use_experts and moe_layers:
+                    cheap_m = json.loads(json.dumps(base))
+                    if self.dead_tensors:
+                        cheap_m["dead_tensors"] = list(self.dead_tensors)
+                    for cg, co in allowed_tiers.items():
+                        if co:
+                            cheap_m["groups"][cg]["tier"] = co[-1]
+                    if kept_exp:
+                        cheap_m["experts"] = {str(il): mk.pack_bitmap(kept_exp[il], n_expert) for il in moe_layers}
+                    min_b = bm(cheap_m)
+                    if min_b > target:
+                        self.log(f"oneshot: skipping infeasible K={K}/{n_expert} (cheapest {min_b} > target {target})")
+                        continue
                 if kept_exp:
                     m_exp = json.loads(json.dumps(base))
                     m_exp["experts"] = {str(il): mk.pack_bitmap(kept_exp[il], n_expert) for il in moe_layers}
+                    if self.dead_tensors:
+                        m_exp["dead_tensors"] = list(self.dead_tensors)
                     key_exp = bmod.mask_key(m_exp)
                     if any(_find_probe(f"p-{key_exp}-{sname}.{ext}") is None for sname in want_stores):
                         self.log(f"oneshot: probing MoE experts K={K}/{n_expert}")
@@ -1526,8 +1591,14 @@ class Run:
                             gen_exp_shift = cg - sg
                 else:
                     m_exp = None
-                    exp_shift = np.zeros(sum(len(u[3]) for u in used), dtype=np.float64)
-                    gen_exp_shift = np.zeros(len(gen_used[0][3]), dtype=np.float64) if gen_used else np.zeros(0, dtype=np.float64)
+                    if base_ref_by_store:
+                        exp_shift = np.concatenate([base_ref_by_store[name] - src for name, _, _, src in used])
+                    else:
+                        exp_shift = np.zeros(sum(len(u[3]) for u in used), dtype=np.float64)
+                    if gen_used and gen_base_ref is not None:
+                        gen_exp_shift = gen_base_ref - gen_used[0][3]
+                    else:
+                        gen_exp_shift = np.zeros(len(gen_used[0][3]), dtype=np.float64) if gen_used else np.zeros(0, dtype=np.float64)
 
                 width_cuts_k: dict[tuple[int, int], np.ndarray] = {}
                 gen_width_cuts_k: dict[tuple[int, int], np.ndarray] = {}
@@ -1606,12 +1677,13 @@ class Run:
                     )
                     ref_sol = {g: options_k[g][0] for g in options_k}
                     ref_t, ref_w = oneshot.unpack_solution(ref_sol)
-                    ref_bytes = bm.spec_bytes(ref_t, ref_w, experts=exp_counts_k)
+                    dead_set = tuple(self.dead_tensors)
+                    ref_bytes = bm.spec_bytes(ref_t, ref_w, experts=exp_counts_k, dead=dead_set)
                     cost_k = {}
                     for g, o in options_k.items():
                         for opt in o:
                             s1 = dict(ref_sol); s1[g] = opt
-                            cost_k[(g, opt)] = bm.spec_bytes(*oneshot.unpack_solution(s1), experts=exp_counts_k) - ref_bytes
+                            cost_k[(g, opt)] = bm.spec_bytes(*oneshot.unpack_solution(s1), experts=exp_counts_k, dead=dead_set) - ref_bytes
                     hdr_k = ref_bytes
                 else:
                     options_k = {g: list(allowed_tiers[g]) + (["drop"] if (allow_drop and (g, "drop") in solo) else []) for g in base["groups"]}
@@ -1621,6 +1693,8 @@ class Run:
                     cost_k = {}
                     ref_tier = "Q8_0" if "Q8_0" in self.ladder else self.ladder[0]
                     ref_m = self.uniform_mask(base, ref_tier)
+                    if self.dead_tensors:
+                        ref_m["dead_tensors"] = list(self.dead_tensors)
                     if kept_exp:
                         ref_m["experts"] = m_exp["experts"]
                     ref_bytes = bm(ref_m)
@@ -1631,7 +1705,7 @@ class Run:
 
                 sur_k = sur_cls(
                     used, solo, width_cuts=width_cuts_k, n_ff0=n_ff0,
-                    base_shift=(exp_shift if kept_exp else None),
+                    base_shift=(exp_shift if (kept_exp or base_ref_by_store) else None),
                 )
                 guard_fn_k = None
                 if gen_used and cap is not None:
@@ -1768,7 +1842,9 @@ class Run:
         m, weights = sr["mask"], sr["weights"]
         fdir = self.dir / "final"
         fdir.mkdir(exist_ok=True)
-        B = bmod.Builder(self.tc, weights, self.groups, str(self.dir / "proxy" / "imatrix.gguf"), self.scratch / "build" / "freeze")
+        q_threads = int((self.cfg.get("probe") or {}).get("quantize_threads", 8))
+        B = bmod.Builder(self.tc, weights, self.groups, str(self.dir / "proxy" / "imatrix.gguf"),
+                         self.scratch / "build" / "freeze", threads=q_threads)
         r1 = B.build(m, fdir / "specialist.gguf")
         r2 = B.build(m, self.scratch / "build" / "freeze" / "rebuild.gguf")
         h1, h2 = sha256_file(r1.path), sha256_file(r2.path)

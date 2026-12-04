@@ -237,6 +237,11 @@ def _build_groups_and_dead(
                 nm = f"blk.{il}.{suf}"
                 if nm in names_present:
                     dead.append(nm)
+    if strip_dead and mtp_blocks:
+        for t in inv:
+            nm = t["name"]
+            if nm.startswith("blk.") and nm.split(".")[1] in mtp_blocks:
+                dead.append(nm)
     dead_set = set(dead)
 
     for t in inv:
@@ -645,9 +650,15 @@ def expert_importance_from_imatrix(
 
     hs = _Hdr(src_gguf)
     try:
+        mtp_blocks = {
+            p[1] for t in hs.tensors
+            if len(p := t["name"].split(".")) > 3 and p[0] == "blk" and p[2] == "nextn"
+        }
         out: dict[int, np.ndarray] = {}
         for t in hs.tensors:
             if t["name"].endswith("ffn_down_exps.weight"):
+                if t["name"].split(".")[1] in mtp_blocks:
+                    continue
                 il = int(t["name"].split(".")[1])
                 n_ff_exp, n_embd, n_exp = int(t["dims"][0]), int(t["dims"][1]), int(t["dims"][2])
                 w = _decode_unquantized_f32(hs.m, hs.data_start + t["offset"], t["n_elements"], t["type"]).reshape(n_exp, n_embd, n_ff_exp)
@@ -785,6 +796,8 @@ def write_variable_width(
         n0 = list(base_ff) if isinstance(base_ff, list) else [int(base_ff)] * n_layer
         e0: dict[int, int] = {}
         for t in h.tensors:
+            if t["name"] in drop:
+                continue
             if t["name"].endswith("ffn_down.weight"):
                 n0[int(t["name"].split(".")[1])] = int(t["dims"][0])
             elif t["name"].endswith("ffn_down_exps.weight"):

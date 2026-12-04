@@ -125,9 +125,13 @@ class ByteModel:
         self.n_expert0: dict[int, int] = {}
         for t in self._tensor_list:
             if t["name"].endswith("ffn_down_exps.weight"):
-                self.n_expert0[int(t["name"].split(".")[1])] = int(t["shape"][2])
+                il = int(t["name"].split(".")[1])
+                if f"blk.{il}.ffn" in groups:
+                    self.n_expert0[il] = int(t["shape"][2])
             elif t["name"].endswith("ffn_gate_inp.weight"):
-                self.n_expert0.setdefault(int(t["name"].split(".")[1]), int(t["shape"][1]))
+                il = int(t["name"].split(".")[1])
+                if f"blk.{il}.ffn" in groups:
+                    self.n_expert0.setdefault(il, int(t["shape"][1]))
         self.vocab_size = int(self.inv["token_embd.weight"]["shape"][1]) if "token_embd.weight" in self.inv else 0
         self._vocab_kv_cut = 0
         self._vocab_rows_kept: int | None = None

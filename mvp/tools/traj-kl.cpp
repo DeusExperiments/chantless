@@ -381,27 +381,30 @@ static std::string score_all_trajs(
             } else {
                 const int fd = fileno(fs);
                 double s_kl = 0, s_nc = 0, s_ns = 0; long s_t1 = 0; int bad = 0, bad_nan = 0;
-                #pragma omp parallel for reduction(+:s_kl,s_nc,s_ns,s_t1,bad,bad_nan) schedule(dynamic, 4)
-                for (long r = 0; r < nrows; ++r) {
-                    const size_t k = k_first + r;
+                #pragma omp parallel reduction(+:s_kl,s_nc,s_ns,s_t1,bad,bad_nan)
+                {
                     std::vector<float> lc(n_vocab), lb(n_vocab);
                     std::vector<ggml_fp16_t> h(n_vocab);
-                    const off_t off = (off_t) k * n_vocab * sizeof(ggml_fp16_t);
-                    if (pread(fd, h.data(), (size_t) n_vocab * sizeof(ggml_fp16_t), off) != (ssize_t) (n_vocab * sizeof(ggml_fp16_t))) { bad += 1; continue; }
-                    ggml_fp16_to_fp32_row(h.data(), lb.data(), n_vocab);
-                    const float * lg = llama_get_logits_ith(ctx, (int) (need[k] - p0));
-                    if (!log_softmax_serial(lg, lc.data(), n_vocab)) { bad_nan += 1; continue; }
-                    double kl = 0; int am_s = 0, am_c = 0;
-                    for (int v = 0; v < n_vocab; ++v) {
-                        const float ls = lb[v];
-                        if (std::isnan(ls) || std::isnan(lc[v])) { bad_nan += 1; break; }
-                        if (ls > -30.0f) kl += std::exp((double) ls) * ((double) ls - lc[v]);
-                        if (ls > lb[am_s]) am_s = v;
-                        if (lc[v] > lc[am_c]) am_c = v;
+                    #pragma omp for schedule(dynamic, 4)
+                    for (long r = 0; r < nrows; ++r) {
+                        const size_t k = k_first + r;
+                        const off_t off = (off_t) k * n_vocab * sizeof(ggml_fp16_t);
+                        if (pread(fd, h.data(), (size_t) n_vocab * sizeof(ggml_fp16_t), off) != (ssize_t) (n_vocab * sizeof(ggml_fp16_t))) { bad += 1; continue; }
+                        ggml_fp16_to_fp32_row(h.data(), lb.data(), n_vocab);
+                        const float * lg = llama_get_logits_ith(ctx, (int) (need[k] - p0));
+                        if (!log_softmax_serial(lg, lc.data(), n_vocab)) { bad_nan += 1; continue; }
+                        double kl = 0; int am_s = 0, am_c = 0;
+                        for (int v = 0; v < n_vocab; ++v) {
+                            const float ls = lb[v];
+                            if (std::isnan(ls) || std::isnan(lc[v])) { bad_nan += 1; break; }
+                            if (ls > -30.0f) kl += std::exp((double) ls) * ((double) ls - lc[v]);
+                            if (ls > lb[am_s]) am_s = v;
+                            if (lc[v] > lc[am_c]) am_c = v;
+                        }
+                        const int32_t y = T.tok[T.tgt[k]];
+                        if (!std::isfinite(kl) || !std::isfinite(lc[y]) || !std::isfinite(lb[y])) { bad_nan += 1; continue; }
+                        s_kl += std::max(0.0, kl); s_nc += -lc[y]; s_ns += -lb[y]; s_t1 += (am_s == am_c);
                     }
-                    const int32_t y = T.tok[T.tgt[k]];
-                    if (!std::isfinite(kl) || !std::isfinite(lc[y]) || !std::isfinite(lb[y])) { bad_nan += 1; continue; }
-                    s_kl += std::max(0.0, kl); s_nc += -lc[y]; s_ns += -lb[y]; s_t1 += (am_s == am_c);
                 }
                 if (bad) { fclose(fs); die("store truncated"); }
                 if (bad_nan) { fclose(fs); die("non-finite KL or NLL detected"); }
@@ -437,10 +440,16 @@ static std::string score_all_trajs(
 }
 
 static void write_json_file(const std::string & path, const std::string & json) {
-    FILE * fo = fopen(path.c_str(), "w");
-    if (!fo) die(("cannot open output: " + path).c_str());
+    const std::string tmp = path + ".part";
+    FILE * fo = fopen(tmp.c_str(), "w");
+    if (!fo) die(("cannot open output: " + tmp).c_str());
     if (fputs(json.c_str(), fo) == EOF || fputc('\n', fo) == EOF || fclose(fo) != 0) {
-        die(("write failed: " + path).c_str());
+        unlink(tmp.c_str());
+        die(("write failed: " + tmp).c_str());
+    }
+    if (rename(tmp.c_str(), path.c_str()) != 0) {
+        unlink(tmp.c_str());
+        die(("rename failed: " + path).c_str());
     }
 }
 

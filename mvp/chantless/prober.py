@@ -226,6 +226,25 @@ class Prober:
                 continue
             by_tier, fb, bpw, fallbacks = plan
             res = cached or ProbeResult(key, fb, bpw, fallbacks=fallbacks)
+            # P0-4 resume safety: reload valid per-store receipt JSONs even if p-{key}-meta.json wasn't written yet.
+            for s in want_stores:
+                if s.name in res.kl:
+                    continue
+                fp = self.work / f"p-{key}-{s.name}.json"
+                if fp.exists():
+                    try:
+                        r = json.loads(fp.read_text())
+                        if r.get("kind", "kl") == s.kind and "kl" in r and "nll_cand" in r:
+                            res.kl[s.name], res.nll[s.name] = float(r["kl"]), float(r["nll_cand"])
+                    except Exception:
+                        fp.unlink(missing_ok=True)
+            if all(s.name in res.kl for s in want_stores):
+                self.cache[key] = res
+                (self.work / f"p-{key}-meta.json").write_text(
+                    json.dumps({"bytes": res.bytes, "bpw": res.bpw, "fallbacks": res.fallbacks})
+                )
+                results[idx] = res
+                continue
             if key not in hs_pending:
                 hs_pending[key] = (by_tier, res)
 

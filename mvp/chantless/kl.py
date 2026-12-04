@@ -7,6 +7,7 @@ the frozen source and reused across candidates.
 from __future__ import annotations
 
 import json
+import os
 import random
 import struct
 from pathlib import Path
@@ -290,19 +291,21 @@ def pack_text(renderer: Renderer, texts: list[str], seq_len: int, n_seq: int) ->
 
 
 def traj_kl(tc: Toolchain, mode: str, model: str, trj: str, store: str, out: str, log: str | None, gpu: str = "",
-            ubatch: int = 2048, threads: int = 8, kv: str = "f16") -> dict:
+            ubatch: int = 2048, threads: int | None = None, kv: str = "f16") -> dict:
     Path(store).mkdir(parents=True, exist_ok=True)
-    env = dict(tc.env_for(gpu), OMP_NUM_THREADS=str(threads))   # bound the row-parallel post-processing pool
+    eff_threads = int(threads if threads is not None else os.environ.get("CHANTLESS_KL_THREADS", "8"))
+    env = dict(tc.env_for(gpu), OMP_NUM_THREADS=str(eff_threads))   # bound the row-parallel post-processing pool
     run([tc.traj_kl, "--mode", mode, "-m", model, "--traj", trj, "--store", store, "--out", out, "--ubatch", str(ubatch),
-         "--threads", str(threads), "-ctk", kv, "-ctv", kv], log, env=env)
+         "--threads", str(eff_threads), "-ctk", kv, "-ctv", kv], log, env=env)
     return json.loads(Path(out).read_text())
 
 
 def traj_kl_manifest(tc: Toolchain, base_model: str, trj: str, store: str, manifest: str | Path, log: str | None,
-                     gpu: str = "", ubatch: int = 2048, threads: int = 8, kv: str = "f16") -> None:
+                     gpu: str = "", ubatch: int = 2048, threads: int | None = None, kv: str = "f16") -> None:
     """Batch-score solo hot-swap probes with a single base model load via `traj-kl --probe-manifest`."""
     Path(store).mkdir(parents=True, exist_ok=True)
-    env = dict(tc.env_for(gpu), OMP_NUM_THREADS=str(threads))
+    eff_threads = int(threads if threads is not None else os.environ.get("CHANTLESS_KL_THREADS", "8"))
+    env = dict(tc.env_for(gpu), OMP_NUM_THREADS=str(eff_threads))
     run([tc.traj_kl, "--mode", "kl", "-m", base_model, "--traj", trj, "--store", store,
-         "--probe-manifest", str(manifest), "--ubatch", str(ubatch), "--threads", str(threads),
+         "--probe-manifest", str(manifest), "--ubatch", str(ubatch), "--threads", str(eff_threads),
          "-ctk", kv, "-ctv", kv], log, env=env)
