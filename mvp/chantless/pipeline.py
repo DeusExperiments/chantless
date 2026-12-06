@@ -335,11 +335,22 @@ class Run:
         any disagreement beyond 1e-3 in log-odds refuses the whole seed and the run scores fresh."""
         import numpy as np
         rec = {}
+        dropped_exam = 0
         for f in sd.get("files") or []:
             ids = [m["id"] for m in json.loads(Path(f["ids"]).read_text())]
             vals = np.load(f["npy"])
             assert len(ids) == len(vals), f["npy"]
-            rec.update({f"{f['prefix']}:{i}": float(v) for i, v in zip(ids, vals) if f"{f['prefix']}:{i}" in self.by_id})
+            for i, v in zip(ids, vals):
+                k = f"{f['prefix']}:{i}"
+                t = self.by_id.get(k)
+                if t is None:
+                    continue
+                if t.split == "exam":
+                    dropped_exam += 1
+                    continue
+                rec[k] = float(v)
+        if dropped_exam:
+            self.log(f"seed filtered: dropped {dropped_exam} exam-split task ids pre-exam")
         if not rec:
             self.log("seed skipped: no matching task ids")
             return
