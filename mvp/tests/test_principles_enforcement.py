@@ -75,3 +75,103 @@ def test_seed_source_scores_excludes_exam_split_ids(tmp_path: Path):
     assert set(scored_ids) == {"p:t0", "p:t1"}
     assert set(seeded["src.gguf"]) == {"p:t0", "p:t1"}
     assert any("dropped 1 exam-split" in msg for msg in logs)
+
+
+def test_search_oneshot_respect_floors_defaults_true(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import chantless.oneshot as oneshot_mod
+
+    assert cfgmod.LearnerConfig().respect_floors is True
+
+    groups = {
+        "blk.0.ffn": {"quantizable": ["blk.0.ffn_up.weight"], "fixed": [], "bytes": 1000, "ne0": 256, "min_ne0": 256, "droppable": True, "no_drop": False},
+    }
+    init = {
+        "schema": "chantless.mask/v3",
+        "source": {"repo": "r", "revision": "rev", "gguf_sha256": "0"},
+        "mode": "preserve",
+        "groups": {"blk.0.ffn": {"tier": "BF16"}},
+        "floors": {"blk.0.ffn": {"min_tier": "Q4_K", "drop_ok": False}},
+    }
+
+    captured_solos: list[set[tuple[str, str]]] = []
+
+    class _Stop(RuntimeError):
+        pass
+
+    def fake_solve(*args, **kwargs):
+        solo = kwargs["solo"] if "solo" in kwargs else next(a for a in args if isinstance(a, dict) and any(isinstance(k, tuple) for k in a))
+        captured_solos.append(set(solo.keys()))
+        raise _Stop()
+
+    def _run_with_lc(lc: dict) -> set[tuple[str, str]]:
+        rdir = tmp_path / f"run_{len(captured_solos)}"
+        (rdir / "probe" / "sanity").mkdir(parents=True)
+        (rdir / "sanity").mkdir(parents=True)
+        (rdir / "sanity" / "uniform.json").write_text(json.dumps({"Q4_K": {"bytes": 250}}), encoding="utf-8")
+        (rdir / "proxy").mkdir(parents=True)
+        (rdir / "proxy" / "base_task.json").write_text(
+            json.dumps({"trajs": [{"n_tgt": 4, "kl": 0.0, "nll_src": 1.0, "nll_cand": 1.0}]}),
+            encoding="utf-8",
+        )
+        base_m = pipeline.mk.new_mask(groups, "BF16", init["source"], "preserve")
+        for tier, kl_val in (("Q8_0", 0.005), ("Q4_K", 0.01), ("IQ3_S", 0.05), ("drop", 0.5)):
+            key = pipeline.bmod.mask_key(pipeline.mk.apply(base_m, "blk.0.ffn", tier))
+            (rdir / "probe" / "sanity" / f"p-{key}-task.json").write_text(
+                json.dumps({"trajs": [{"n_tgt": 4, "kl": kl_val, "nll_src": 1.0, "nll_cand": 1.0 + kl_val}]}),
+                encoding="utf-8",
+            )
+        r = pipeline.Run.__new__(pipeline.Run)
+        r.dir = rdir
+        r.groups = groups
+        r.ladder = ["BF16", "Q8_0", "Q4_K", "IQ3_S"]
+        r.mode = "preserve"
+        r.classifier = False
+        r.src = str(tmp_path / "src.gguf")
+        r.probe_src = r.src
+        r.info = {"arch": "qwen3", "n_layer": 1}
+        r.cfg = {"proxy": {}, "learner": lc}
+        r.log = lambda _m: None
+        r._source_pin = lambda: init["source"]
+        r.stores = lambda: {"task": {}}
+        r.build_and_audit = lambda *a, **kw: None
+        r.tc = SimpleNamespace()
+        r.ev = None
+        r.dead_tensors = []
+        r.uniform_mask = lambda b, t: pipeline.mk.apply(b, "blk.0.ffn", t)
+
+        monkeypatch.setattr(pipeline.gguf_ops, "ffn_widths", lambda _p: {})
+        monkeypatch.setattr(pipeline, "_SliceCacheBuilder", lambda *a, **kw: SimpleNamespace(cleanup=lambda: None))
+        class _FakeBM:
+            def __call__(self, *a, **kw):
+                return 1000
+            def calibrate(self, *a, **kw):
+                return None
+            def base_bytes(self):
+                return 1000
+            def group_bytes(self, g, t):
+                return {"BF16": 1000, "Q8_0": 500, "Q4_K": 250, "IQ3_S": 180, "drop": 0}[t]
+            def lazy_bytes(self, *a, **kw):
+                return 0
+            def mask_bytes(self, *a, **kw):
+                return 400
+
+        monkeypatch.setattr(oneshot_mod, "ByteModel", lambda *a, **kw: _FakeBM())
+        monkeypatch.setattr(oneshot_mod, "solve", fake_solve)
+        P = SimpleNamespace(
+            probe=lambda m, want: {},
+            work=rdir / "probe" / "sanity",
+            stores=[SimpleNamespace(kind="kl", name="task", weight=1.0)],
+            builder=None,
+        )
+        with pytest.raises(_Stop):
+            r._search_oneshot(P, init, lc)
+        return captured_solos[-1]
+
+    solo_default = _run_with_lc({"algo": "oneshot", "target_bytes": 400, "oneshot_tiers": ["Q8_0", "Q4_K", "IQ3_S"], "allow_drop": True})
+    assert ("blk.0.ffn", "IQ3_S") not in solo_default
+    assert ("blk.0.ffn", "drop") not in solo_default
+    assert ("blk.0.ffn", "Q4_K") in solo_default
+
+    solo_false = _run_with_lc({"algo": "oneshot", "target_bytes": 400, "oneshot_tiers": ["Q8_0", "Q4_K", "IQ3_S"], "allow_drop": True, "respect_floors": False})
+    assert ("blk.0.ffn", "IQ3_S") in solo_false
+    assert ("blk.0.ffn", "drop") in solo_false

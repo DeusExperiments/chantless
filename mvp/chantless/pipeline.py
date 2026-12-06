@@ -1353,7 +1353,7 @@ class Run:
 
         default_tiers = lc.get("oneshot_tiers", self.ladder[1:] if is_kl_mode else ["Q8_0", "Q4_K", "IQ2_XS", "IQ1_S"])
         group_tier_overrides = lc.get("group_tiers", {})
-        respect_floors = lc.get("respect_floors", False)
+        respect_floors = True if lc.get("respect_floors") is None else bool(lc["respect_floors"])
         floors = init.get("floors", {}) if respect_floors else {}
 
         # P0-3: when pins are active, subtract pinned-base vector so solo[(g, t)] measures true marginal delta!
