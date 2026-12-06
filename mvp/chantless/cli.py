@@ -412,8 +412,9 @@ def main():
         else:
             sr_p = run.dir / "search_result.json"
             if sr_p.exists():
+                sr = run._check_gated_promotion("out-mask", json.loads(sr_p.read_text()))
                 Path(a.out_mask).parent.mkdir(parents=True, exist_ok=True)
-                Path(a.out_mask).write_text(json.dumps(json.loads(sr_p.read_text())["mask"], indent=2))
+                Path(a.out_mask).write_text(json.dumps(sr["mask"], indent=2))
     if getattr(a, "out", None):
         sp = run.dir / "final" / "specialist.gguf"
         if sp.exists():

@@ -249,3 +249,39 @@ def test_learn_run_generative_controls_complete_gating(tmp_path: Path, monkeypat
     assert res_off["controls_missing"] == ["empty", "flipped", "shuffled"]
     assert res_off["accepted"] is False
     assert any("partial controls" in m for m in logs_off)
+
+
+def test_cli_out_mask_fallback_refuses_ungated_promotion_unless_opted_in(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import sys
+    from chantless import cli
+
+    run_dir = tmp_path / "run_cli"
+    run_dir.mkdir()
+    (run_dir / "search_result.json").write_text(
+        json.dumps({"mask": {"schema": "chantless.mask/v3", "groups": {}}, "weights": "src.gguf", "gate_on_record": False}),
+        encoding="utf-8",
+    )
+
+    def _invoke(allow_ungated: bool, out_path: Path):
+        cfg = {"stats": {"allow_small_pool": True, "allow_ungated_promotion": allow_ungated}}
+        fake_run = pipeline.Run.__new__(pipeline.Run)
+        fake_run.dir = run_dir
+        fake_run.cfg = cfg
+        fake_run.run_phases = lambda upto=None: None
+
+        monkeypatch.setattr(cli, "_load_validated", lambda _p, _cmd, _ov=None: SimpleNamespace(to_raw_dict=lambda: cfg))
+        monkeypatch.setattr(cli, "Run", lambda _cfg: fake_run)
+        monkeypatch.setattr(cli.os, "setpgrp", lambda: None)
+        monkeypatch.setattr(cli.signal, "signal", lambda *a, **kw: None)
+        monkeypatch.setattr(sys, "argv", ["chantless", "extract", "--config", "cfg.yaml", "--upto", "search", "--out-mask", str(out_path)])
+        cli.main()
+
+    out_blocked = tmp_path / "blocked.mask.json"
+    with pytest.raises(RuntimeError, match="out-mask: refusing promotion with gate_on_record=False"):
+        _invoke(False, out_blocked)
+    assert not out_blocked.exists()
+
+    out_allowed = tmp_path / "allowed.mask.json"
+    _invoke(True, out_allowed)
+    assert out_allowed.exists()
+    assert json.loads(out_allowed.read_text(encoding="utf-8"))["schema"] == "chantless.mask/v3"
