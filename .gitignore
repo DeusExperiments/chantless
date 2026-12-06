@@ -27,3 +27,8 @@ __pycache__/
 
 # Workspace instructions stay local (removed from public release 2026-12-22)
 /AGENTS.md
+
+# Local run artifacts, demos, and generated assets
+/runs/
+/demos/
+/generated_images/
