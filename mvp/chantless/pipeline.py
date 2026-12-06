@@ -434,7 +434,19 @@ class Run:
         k = min(max_per_task, max(1, math.ceil(n / max(1, len(tasks)))))
         return self.jobs(tag, tasks, k)
 
+    def _verify_pinned_toolchain(self):
+        rp = self.dir / "run.json"
+        if not rp.exists():
+            return
+        pinned = (read_json(rp).get("pins") or {}).get("traj_kl_sha256")
+        tk = (self.cfg.get("toolchain") or {}).get("traj_kl")
+        if pinned and tk and Path(tk).is_file():
+            actual = sha256_file(tk)
+            if actual != pinned:
+                raise RuntimeError(f"traj_kl sha256 {actual} != pinned {pinned} in run.json")
+
     def run_phases(self, upto: str | None = None):
+        self._verify_pinned_toolchain()
         for p in PHASES:
             self.guard.phase = p
             if self.done(p):

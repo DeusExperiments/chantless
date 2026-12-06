@@ -729,3 +729,40 @@ def test_build_groups_and_dead_hyper_connection_kv_driven():
     assert g_q4_absent["blk.0.ffn"]["droppable"] is True
 
 
+def test_qwen3_golden_groups_and_mask():
+    n_embd, n_ff, n_vocab = 256, 512, 1024
+    inv = [
+        {"name": "token_embd.weight", "type": "BF16", "shape": [n_embd, n_vocab], "n_elements": n_embd * n_vocab, "n_bytes": 2 * n_embd * n_vocab},
+        {"name": "output.weight", "type": "BF16", "shape": [n_embd, n_vocab], "n_elements": n_embd * n_vocab, "n_bytes": 2 * n_embd * n_vocab},
+        {"name": "output_norm.weight", "type": "F32", "shape": [n_embd], "n_elements": n_embd, "n_bytes": 4 * n_embd},
+    ]
+    for il in range(2):
+        p = f"blk.{il}."
+        for suf, sh in (
+            ("attn_norm.weight", [n_embd]), ("attn_q.weight", [n_embd, n_embd]),
+            ("attn_k.weight", [n_embd, n_embd]), ("attn_v.weight", [n_embd, n_embd]),
+            ("attn_q_norm.weight", [n_embd]), ("attn_k_norm.weight", [n_embd]),
+            ("attn_output.weight", [n_embd, n_embd]), ("ffn_norm.weight", [n_embd]),
+            ("ffn_gate.weight", [n_embd, n_ff]), ("ffn_up.weight", [n_embd, n_ff]),
+            ("ffn_down.weight", [n_ff, n_embd]),
+        ):
+            nel = int(np.prod(sh))
+            inv.append({"name": p + suf, "type": "F32" if len(sh) == 1 else "BF16", "shape": sh, "n_elements": nel, "n_bytes": (4 if len(sh) == 1 else 2) * nel})
+
+    groups, dead = gguf_ops._build_groups_and_dead(inv, kvs={"general.architecture": "qwen3"})
+    assert dead == []
+    assert set(k for k in groups if not k.startswith("_")) == {
+        "token_embd", "output", "blk.0.attn", "blk.0.ffn", "blk.1.attn", "blk.1.ffn"
+    }
+    assert groups["token_embd"]["droppable"] is False
+    assert groups["output"]["droppable"] is False
+    for il in range(2):
+        assert groups[f"blk.{il}.attn"]["droppable"] is True
+        assert groups[f"blk.{il}.attn"]["kv"] is True
+        assert groups[f"blk.{il}.ffn"]["droppable"] is True
+    m = mk.new_mask(groups, "BF16", {"repo": "Qwen/Qwen3-4B", "revision": "main"})
+    m = mk.apply(m, "blk.1.ffn", "Q4_K")
+    mk.validate(m, groups)
+
+
+

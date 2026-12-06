@@ -285,3 +285,46 @@ def test_cli_out_mask_fallback_refuses_ungated_promotion_unless_opted_in(tmp_pat
     _invoke(True, out_allowed)
     assert out_allowed.exists()
     assert json.loads(out_allowed.read_text(encoding="utf-8"))["schema"] == "chantless.mask/v3"
+
+
+def test_split_guard_pre_exam_and_single_use(tmp_path: Path):
+    tasks = [
+        Task(id="s0", family="f0", split="search", prompt="p", meta={}),
+        Task(id="sel0", family="f1", split="select", prompt="p", meta={}),
+        Task(id="ex0", family="f2", split="exam", prompt="p", meta={}),
+    ]
+    sg = pipeline.SplitGuard(tasks)
+    assert [t.id for t in sg.get("search")] == ["s0"]
+    assert [t.id for t in sg.get("select")] == ["sel0"]
+    for phase in ("prepare", "pool", "aa", "proxy", "sanity", "search", "freeze"):
+        sg.phase = phase
+        with pytest.raises(PermissionError, match="exam"):
+            sg.get("exam")
+    sg.phase = "exam"
+    assert [t.id for t in sg.get("exam")] == ["ex0"]
+
+    r = pipeline.Run.__new__(pipeline.Run)
+    r.dir = tmp_path
+    r.cfg = {}
+    (tmp_path / "gates").mkdir()
+    (tmp_path / "gates" / "exam.json").write_text("{}", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="already spent"):
+        r.phase_exam()
+
+
+def test_receipt_toolchain_sha_mismatch_rejected(tmp_path: Path):
+    tk = tmp_path / "traj-kl"
+    tk.write_bytes(b"binary-v1")
+    r = pipeline.Run.__new__(pipeline.Run)
+    r.dir = tmp_path
+    r.cfg = {"toolchain": {"traj_kl": str(tk)}}
+    (tmp_path / "run.json").write_text(
+        json.dumps({"pins": {"traj_kl_sha256": pipeline.sha256_file(tk)}}),
+        encoding="utf-8",
+    )
+    r._verify_pinned_toolchain()
+
+    tk.write_bytes(b"binary-v2-tampered")
+    with pytest.raises(RuntimeError, match="traj_kl sha256"):
+        r._verify_pinned_toolchain()
+
