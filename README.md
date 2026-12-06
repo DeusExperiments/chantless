@@ -14,6 +14,12 @@ In practice, you hand Chantless a small batch of up to 25 real mistakes. Instead
 
 ---
 
+## Architecture
+
+![Chantless high-level architecture](assets/chantless-architecture.png)
+
+---
+
 ## Quickstart
 
 ```bash
