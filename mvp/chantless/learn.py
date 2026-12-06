@@ -3008,8 +3008,24 @@ def run_generative(cfg: dict, fold: int | None = None, log=print) -> dict:
         elif sel_tasks:
             accepted = bool(accepted and env_metrics["learned"]["gate_pass"])
 
+    required_controls = ("base", "empty", "flipped", "shuffled")
+    controls_present = sorted(k for k in required_controls if k in arms)
+    controls_missing = sorted(k for k in required_controls if k not in arms)
+    controls_complete = len(controls_missing) == 0
+    controls_allow_partial = bool(c.get("controls_allow_partial", False))
+    if not controls_complete:
+        log(
+            f"WARNING: learn_generative {tag} ran with partial controls "
+            f"(present={controls_present}, missing={controls_missing}, controls_allow_partial={controls_allow_partial})"
+        )
+        if not controls_allow_partial:
+            accepted = False
+
     res = {
         "accepted": accepted,
+        "controls_complete": controls_complete,
+        "controls_present": controls_present,
+        "controls_missing": controls_missing,
         "fold": fold,
         "lineage": rec_learned,
         "controls_lineage": control_recs,

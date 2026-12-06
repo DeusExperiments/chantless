@@ -503,6 +503,7 @@ class LearnSpecConfig(StrictModel):
     select_limit: int | None = None
     gate_ref_model: str | None = None
     controls: bool = True
+    controls_allow_partial: bool = False
     alpha: float = 0.05
     gate_margin: float = 0.03
     last_blocks: int | None = None

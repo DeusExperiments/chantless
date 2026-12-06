@@ -175,3 +175,77 @@ def test_search_oneshot_respect_floors_defaults_true(tmp_path: Path, monkeypatch
     solo_false = _run_with_lc({"algo": "oneshot", "target_bytes": 400, "oneshot_tiers": ["Q8_0", "Q4_K", "IQ3_S"], "allow_drop": True, "respect_floors": False})
     assert ("blk.0.ffn", "IQ3_S") in solo_false
     assert ("blk.0.ffn", "drop") in solo_false
+
+
+def test_learn_run_generative_controls_complete_gating(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from chantless import kl, learn
+
+    assert cfgmod.LearnSpecConfig(model="m.gguf", out_dir="out").controls_allow_partial is False
+    assert cfgmod.LearnSpecConfig(model="m.gguf", out_dir="out", controls_allow_partial=True).controls_allow_partial is True
+
+    model_p = tmp_path / "base.gguf"
+    model_p.write_bytes(b"stub")
+
+    monkeypatch.setattr(learn, "_tokenize_seq_lessons", lambda tc, m, rows, **kw: rows)
+    monkeypatch.setattr(learn, "_load_replay_trajs", lambda tc, m, sp, **kw: [])
+    monkeypatch.setattr(learn, "learn_gates_seq", lambda *a, **kw: (Path(a[4]).write_bytes(b"G"), {"off": 1})[1])
+    monkeypatch.setattr(learn, "sha256", lambda p: "0")
+    monkeypatch.setattr(kl, "write_trj", lambda p, recs: {"n_seq": len(recs), "n_targets": len(recs)})
+    monkeypatch.setattr(
+        kl,
+        "traj_kl",
+        lambda tc, mode, model, trj, store, out, *a, **kw: {
+            "trajs": [{"nll_cand": 0.4 if "apprentice" in str(model) else 1.0}] * 10
+        },
+    )
+
+    full_lessons = [
+        {"pos_tokens": [1, 2, 3, 4], "pos_targets": [2, 3], "neg_tokens": [1, 2, 5, 6], "neg_targets": [2, 3]},
+        {"pos_tokens": [10, 11, 12, 13], "pos_targets": [2, 3], "neg_tokens": [10, 11, 14, 15], "neg_targets": [2, 3]},
+    ]
+    pos_only_lessons = [
+        {"pos_tokens": [1, 2, 3, 4], "pos_targets": [2, 3]},
+        {"pos_tokens": [10, 11, 12, 13], "pos_targets": [2, 3]},
+    ]
+
+    def _run(tag_dir: str, lessons: list[dict], extra_learn: dict):
+        logs: list[str] = []
+        cfg = {
+            "toolchain": {"llama_bin": str(tmp_path), "traj_kl": str(tmp_path / "tk"), "gpus": [""]},
+            "learn": {
+                "mode": "generative",
+                "method": "gates_seq",
+                "model": str(model_p),
+                "out_dir": str(tmp_path / tag_dir),
+                "lessons": lessons,
+                "controls": True,
+                **extra_learn,
+            },
+        }
+        res = learn.run_generative(cfg, log=logs.append)
+        return res, logs
+
+    res_full, logs_full = _run("full", full_lessons, {})
+    assert res_full["controls_complete"] is True
+    assert res_full["controls_present"] == ["base", "empty", "flipped", "shuffled"]
+    assert res_full["controls_missing"] == []
+    assert res_full["accepted"] is True
+    assert not any("partial controls" in m for m in logs_full)
+
+    res_part, logs_part = _run("partial_default", pos_only_lessons, {})
+    assert res_part["controls_complete"] is False
+    assert res_part["controls_missing"] == ["flipped"]
+    assert res_part["accepted"] is False
+    assert any("partial controls" in m for m in logs_part)
+
+    res_opt, logs_opt = _run("partial_optin", pos_only_lessons, {"controls_allow_partial": True})
+    assert res_opt["controls_complete"] is False
+    assert res_opt["controls_missing"] == ["flipped"]
+    assert res_opt["accepted"] is True
+    assert any("partial controls" in m for m in logs_opt)
+
+    res_off, logs_off = _run("controls_off", full_lessons, {"controls": False})
+    assert res_off["controls_complete"] is False
+    assert res_off["controls_missing"] == ["empty", "flipped", "shuffled"]
+    assert res_off["accepted"] is False
+    assert any("partial controls" in m for m in logs_off)
