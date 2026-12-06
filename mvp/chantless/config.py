@@ -140,6 +140,7 @@ class StatsConfig(StrictModel):
     n_override: int | None = None
     v_min: float = 0.05
     allow_small_pool: bool = False
+    allow_ungated_promotion: bool = False
     reuse_source: bool = True
 
 

@@ -1837,8 +1837,20 @@ class Run:
         return (str(gg), [rec], m) if accept else (self.src, [], m)
 
     # ------------------------------------------------------------------ freeze
+    def _check_gated_promotion(self, phase: str, sr: dict | None = None) -> dict | None:
+        if sr is None:
+            p = self.dir / "search_result.json"
+            if not p.exists():
+                return None
+            sr = read_json(p)
+        if sr.get("gate_on_record") is False and not bool((self.cfg.get("stats") or {}).get("allow_ungated_promotion")):
+            raise RuntimeError(
+                f"{phase}: refusing promotion with gate_on_record=False (set stats.allow_ungated_promotion=true to override)"
+            )
+        return sr
+
     def phase_freeze(self):
-        sr = read_json(self.dir / "search_result.json")
+        sr = self._check_gated_promotion("freeze", read_json(self.dir / "search_result.json"))
         m, weights = sr["mask"], sr["weights"]
         fdir = self.dir / "final"
         fdir.mkdir(exist_ok=True)
@@ -1926,6 +1938,7 @@ class Run:
     def phase_exam(self):
         if (self.dir / "gates" / "exam.json").exists():
             raise RuntimeError("exam split already spent")
+        self._check_gated_promotion("exam")
         pc, st = self.cfg.get("pool") or {}, self.cfg.get("stats") or {}
         runs = 1 if pc.get("runs") is None else pc["runs"]
         min_pass = 1 if pc.get("min_pass") is None else pc["min_pass"]
