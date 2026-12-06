@@ -1564,17 +1564,44 @@ class Run:
             best_k = None
             for K in cand_ks:
                 kept_exp = {il: np.sort(exp_order[il][:K]) for il in moe_layers} if (use_experts and moe_layers and K < n_expert) else {}
-                # P1-2: skip mathematically infeasible K before paying for a 100 GB slice + quantize + probe.
                 if use_experts and moe_layers:
-                    cheap_m = json.loads(json.dumps(base))
-                    if self.dead_tensors:
-                        cheap_m["dead_tensors"] = list(self.dead_tensors)
+                    cheap_widths: dict[int, int] | None = None
+                    if lc.get("widths") and n_ff0:
+                        fracs = lc.get("width_fractions") or [0.75, 0.5, 0.25, 0.0625]
+                        step = int(lc.get("width_step") or 256)
+                        cheap_widths = {}
+                        for il, full in n_ff0.items():
+                            cands_w = [w for f in fracs if 0 < (w := round(full * f / step) * step) < full]
+                            if not cands_w:
+                                top_aligned = (full - 1) // step * step
+                                if 0 < top_aligned < full:
+                                    cands_w.append(top_aligned)
+                            cheap_widths[il] = min(cands_w) if cands_w else full
+                    exp_counts_chk = {il: K for il in moe_layers} if kept_exp else None
+                    dead_t = tuple(self.dead_tensors)
+                    base_tiers = {cg: base["groups"][cg]["tier"] for cg in base["groups"]}
+                    cheap_tiers = dict(base_tiers)
                     for cg, co in allowed_tiers.items():
-                        if co:
-                            cheap_m["groups"][cg]["tier"] = co[-1]
-                    if kept_exp:
-                        cheap_m["experts"] = {str(il): mk.pack_bitmap(kept_exp[il], n_expert) for il in moe_layers}
-                    min_b = bm(cheap_m)
+                        if allow_drop and (cg, "drop") in solo:
+                            cheap_tiers[cg] = "drop"
+                        elif co:
+                            cheap_tiers[cg] = min(
+                                co,
+                                key=lambda t: bm.spec_bytes({**base_tiers, cg: t}, cheap_widths, experts=exp_counts_chk, dead=dead_t),
+                            )
+                    min_b = bm.spec_bytes(
+                        cheap_tiers,
+                        cheap_widths,
+                        experts=exp_counts_chk,
+                        dead=dead_t,
+                    )
+                    if keep_vocab is not None:
+                        t_tiers = {
+                            tab: cheap_tiers.get("output" if tab == "output.weight" else "token_embd", "Q4_K")
+                            for tab in ("token_embd.weight", "per_layer_token_embd.weight", "output.weight")
+                            if tab in bm.inv
+                        }
+                        min_b -= vocabmod.vocab_trim_byte_savings(self.probe_src, keep_vocab, t_tiers)
                     if min_b > target:
                         self.log(f"oneshot: skipping infeasible K={K}/{n_expert} (cheapest {min_b} > target {target})")
                         continue
