@@ -700,3 +700,32 @@ inline float * llama_get_logits_ith(llama_context * c, int32_t i) {
     np.testing.assert_allclose(got1, ref1, rtol=0, atol=0)
     np.testing.assert_allclose(got2, ref2, rtol=0, atol=0)
 
+
+def test_build_groups_and_dead_hyper_connection_kv_driven():
+    inv = [
+        {"name": "token_embd.weight", "type": "BF16", "shape": [256, 512], "n_elements": 131072, "n_bytes": 262144},
+        {"name": "blk.0.attn_norm.weight", "type": "F32", "shape": [256], "n_elements": 256, "n_bytes": 1024},
+        {"name": "blk.0.attn_q.weight", "type": "BF16", "shape": [256, 256], "n_elements": 65536, "n_bytes": 131072},
+        {"name": "blk.0.ffn_norm.weight", "type": "F32", "shape": [256], "n_elements": 256, "n_bytes": 1024},
+        {"name": "blk.0.ffn_up.weight", "type": "BF16", "shape": [256, 512], "n_elements": 131072, "n_bytes": 262144},
+    ]
+
+    g_custom_hc, _ = gguf_ops._build_groups_and_dead(
+        inv, kvs={"general.architecture": "custom_hc", "custom_hc.hyper_connection.count": 4}
+    )
+    assert g_custom_hc["blk.0.attn"]["droppable"] is False
+    assert g_custom_hc["blk.0.ffn"]["droppable"] is False
+
+    g_q4_count1, _ = gguf_ops._build_groups_and_dead(
+        inv, kvs={"general.architecture": "qwen4exp", "qwen4exp.hyper_connection.count": 1}
+    )
+    assert g_q4_count1["blk.0.attn"]["droppable"] is True
+    assert g_q4_count1["blk.0.ffn"]["droppable"] is True
+
+    g_q4_absent, _ = gguf_ops._build_groups_and_dead(
+        inv, kvs={"general.architecture": "qwen4exp"}
+    )
+    assert g_q4_absent["blk.0.attn"]["droppable"] is True
+    assert g_q4_absent["blk.0.ffn"]["droppable"] is True
+
+

@@ -222,10 +222,7 @@ def _build_groups_and_dead(
         or int((kvs or {}).get(f"{arch}.num_loops", 0) or 0) > 1
         or int((kvs or {}).get(f"{arch}.attn_res.block_size", 0) or 0) > 0
     )
-    has_hc = (
-        arch == "qwen4exp"
-        or int((kvs or {}).get(f"{arch}.hyper_connection.count", 0) or 0) > 1
-    )
+    has_hc = int((kvs or {}).get(f"{arch}.hyper_connection.count", 0) or 0) > 1
     no_drop = has_loop or has_hc
     has_ngram_ple = bool((kvs or {}).get(f"{arch}.ple.ngram_size"))
 
