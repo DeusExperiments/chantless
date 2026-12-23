@@ -2307,8 +2307,9 @@ def learn_gates_seq(
     device: str | None = None,
     mask_in: dict | str | Path | None = None,
     mask_out: str | Path | None = None,
+    on_step=None,
 ) -> dict:
-    """Generative / tool-calling switch Apprentice (`<=25` mistake lessons + replay KL hold + A-GEM projection).
+    """Generative / tool-calling switch Apprentice (mistake lessons + replay KL hold + A-GEM projection).
 
     Optimizes straight-through binary MLP neuron switches `theta` (`1` bit/neuron, zero weight values changed, zero bytes added):
       - Lesson objective: `-nll_weight * mean_logp(y+ | x) + margin_weight * softplus(margin - (mean_logp(y+ | x) - mean_logp(y- | x)))`
@@ -2388,12 +2389,19 @@ def learn_gates_seq(
     use_agem = True if cfg.get("project") is None else bool(cfg["project"])
 
     log(f"learn_gates_seq: {sum(w.numel() for w in flat):,} switches across {len(layers)} FFN layers, {len(lessons)} lessons, {len(rep_trajs)} replay")
+    # Optional shuffled epochs give each lesson a turn, even on large datasets.
+    remaining = []
     hist: list[tuple[float, float, float]] = []
     conflicts = 0
 
     for step in range(steps):
         if lessons and nf > 0 and (nll_w > 0 or margin_w > 0):
-            fb_batch = rng.sample(lessons, min(nf, len(lessons)))
+            if cfg.get("shuffle_epochs"):
+                if not remaining:
+                    remaining = rng.sample(lessons, len(lessons))
+                fb_batch, remaining = remaining[:nf], remaining[nf:]
+            else:
+                fb_batch = rng.sample(lessons, min(nf, len(lessons)))
             pos_seqs = [r["pos_tokens"] for r in fb_batch]
             pos_tgts = [r["pos_targets"] for r in fb_batch]
             h_pos = _forward_backbone(model, pos_seqs, device, amp, round_to=pad_mult, prefix_cache=prefix_cache)
@@ -2465,6 +2473,9 @@ def learn_gates_seq(
             opt.step()
 
         hist.append((float(loss_nll.item()), float(loss_margin.item()), float(loss_hold.item())))
+        if on_step is not None:
+            with torch.no_grad():
+                on_step(step + 1, theta)
         if step % max(1, steps // 5) == 0 or step == steps - 1:
             log(f"learn_gates_seq step {step}/{steps}: nll={hist[-1][0]:.4f} margin={hist[-1][1]:.4f} replay_kl={hist[-1][2]:.5f}")
 
