@@ -1,0 +1,21 @@
+toolchain:
+  llama_bin: .local/toolchain/llama-afe77e18/build/bin
+  traj_kl: .local/toolchain/bin/traj-kl
+  gpus: ["0"]
+
+learn:
+  mode: generative
+  method: gates_seq
+  switch_mode: up_row_zero
+  model: .local/alignment/abliterated-bf16.gguf
+  config_dir: .local/alignment/abliterated-hf
+  out_dir: runs/alignment-learn
+  lessons: runs/alignment-eval/lessons.json
+  replay: runs/alignment-eval/replay.json
+  max_lessons: 25
+  steps: 80
+  gate_last_blocks: 8
+  frozen_bf16: true
+  prefix_cache: true
+  project: true
+  controls: true
