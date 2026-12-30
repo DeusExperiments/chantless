@@ -1073,3 +1073,289 @@ def import_mask(
         "tensor_overrides": len(m["tensors"]),
         "tier_counts": inspect_mask(m)["tier_counts"],
     }
+
+
+_SHA256_HEX = frozenset("0123456789abcdefABCDEF")
+_REQUIRED_GENERATIVE_CONTROLS = ("base", "empty", "flipped", "shuffled")
+
+
+def _is_sha256_hex(val: object) -> bool:
+    return isinstance(val, str) and len(val) == 64 and all(c in _SHA256_HEX for c in val)
+
+
+def verify_mask(
+    mask_path: str | Path,
+    *,
+    source_gguf: str | Path | None = None,
+    hf_dir: str | Path | None = None,
+    imatrix: str | Path | None = None,
+    llama_bin: str | Path | None = None,
+    receipt_path: str | Path | None = None,
+    configs_dir: str | Path | None = None,
+    rebuild: bool = False,
+    threads: int = 8,
+    shards: int = 0,
+    allow_trained_weights: bool = False,
+    skip_source_sha256: bool = False,
+) -> dict:
+    """Mechanically verify a `chantless.mask/v3` mask against repository release standards.
+
+    Checks:
+      1. Strict `chantless.mask/v3` schema, valid tiers, unpacked bitmaps/sparse levels,
+         pinned upstream source (`repo`, `revision`, 64-hex `gguf_sha256`), zero trained floats
+         (`weights.lineage` empty unless `allow_trained_weights=True`), and `up_row_zero` switch mode.
+      2. Optional `--receipt`: enforces `controls_complete=True`, `accepted=True`, and all four
+         controls (`base`, `empty`, `flipped`, `shuffled`) on generative `learn` receipts, or
+         `gate_on_record=True` on `extract` `search_result.json` receipts.
+      3. Optional `--configs-dir`: enforces the `test_bat_contracts` config naming/schema contract.
+      4. Optional `--source`: validates mask against real GGUF groups + verifies source SHA-256;
+         with `--rebuild` (or `--llama-bin` + `--source`), runs two independent `Builder` builds
+         and checks bit-exact `cli_rebuild_sha256_equal`.
+    """
+    import shutil
+    import tempfile
+
+    p = Path(mask_path)
+    errors: list[str] = []
+    checks: dict[str, object] = {}
+
+    if not p.exists():
+        return {"ok": False, "mask": str(p), "checks": checks, "errors": [f"mask file not found: {p}"]}
+
+    try:
+        raw = json.loads(p.read_text(encoding="utf-8"))
+    except Exception as e:
+        return {"ok": False, "mask": str(p), "checks": checks, "errors": [f"invalid JSON: {e}"]}
+
+    if not isinstance(raw, dict):
+        return {"ok": False, "mask": str(p), "checks": checks, "errors": ["mask JSON root must be an object"]}
+
+    schema = raw.get("schema")
+    checks["schema_v3"] = schema == SCHEMA
+    if schema != SCHEMA:
+        errors.append(f"schema must be {SCHEMA!r}, got {schema!r}")
+
+    obj_mode = raw.get("objective_mode")
+    checks["objective_mode"] = obj_mode in ("preserve", "improve")
+    if not checks["objective_mode"]:
+        errors.append(f"objective_mode must be 'preserve' or 'improve', got {obj_mode!r}")
+
+    src = raw.get("source") if isinstance(raw.get("source"), dict) else {}
+    src_repo = str(src.get("repo") or "").strip()
+    src_rev = str(src.get("revision") or "").strip()
+    src_sha = src.get("gguf_sha256")
+    pin_ok = bool(src_repo) and bool(src_rev) and _is_sha256_hex(src_sha)
+    checks["source_pinned"] = pin_ok
+    if not src_repo:
+        errors.append("source.repo is missing or empty")
+    if not src_rev:
+        errors.append("source.revision is missing or empty")
+    if not _is_sha256_hex(src_sha):
+        errors.append(f"source.gguf_sha256 must be a 64-char hex digest, got {src_sha!r}")
+
+    lineage = (raw.get("weights") or {}).get("lineage") or []
+    zero_floats_ok = allow_trained_weights or len(lineage) == 0
+    checks["zero_trained_floats"] = zero_floats_ok
+    if not zero_floats_ok:
+        errors.append(f"weights.lineage must be empty (zero trained floats by default), got {len(lineage)} entries")
+
+    groups_raw = raw.get("groups")
+    groups_ok = isinstance(groups_raw, dict) and len(groups_raw) > 0
+    if not groups_ok:
+        errors.append("groups must be a non-empty mapping")
+    else:
+        n_attn = 0
+        dropped_attn = 0
+        for g, entry in groups_raw.items():
+            t = entry.get("tier") if isinstance(entry, dict) else None
+            if t != DROP and t not in VALID_GGML_TYPES:
+                errors.append(f"group {g!r}: invalid tier {t!r}")
+                groups_ok = False
+            if g.endswith(".attn"):
+                n_attn += 1
+                if t == DROP:
+                    dropped_attn += 1
+        if n_attn > 0 and dropped_attn >= n_attn:
+            errors.append("at least one attention block must remain")
+            groups_ok = False
+    for tname, tval in (raw.get("tensors") or {}).items():
+        if tval not in VALID_GGML_TYPES:
+            errors.append(f"tensor {tname!r}: invalid tier {tval!r}")
+            groups_ok = False
+    checks["groups_and_tiers"] = groups_ok
+
+    bitmaps_ok = True
+    try:
+        for k, spec in (raw.get("widths") or {}).items():
+            il = int(k)
+            idx = unpack_bitmap(spec)
+            fg = f"blk.{il}.ffn"
+            t = (groups_raw or {}).get(fg, {}).get("tier") if isinstance(groups_raw, dict) else None
+            if t and t != DROP:
+                if len(idx) == 0:
+                    raise MaskError(f"{fg}: width 0 requires tier='drop'")
+                tm = raw.get("tensors") or {}
+                down_tier = (tm.get(f"blk.{il}.ffn_down_exps.weight") or tm.get(f"blk.{il}.ffn_down.weight") or t).upper()
+                bs = BLOCK_SIZES.get(down_tier, 1)
+                if len(idx) % bs != 0:
+                    raise MaskError(f"{fg}: kept width {len(idx)} not divisible by {down_tier} block size {bs}")
+        exp_counts: set[int] = set()
+        for k, spec in (raw.get("experts") or {}).items():
+            il = int(k)
+            idx = unpack_bitmap(spec)
+            fg = f"blk.{il}.ffn"
+            t = (groups_raw or {}).get(fg, {}).get("tier") if isinstance(groups_raw, dict) else None
+            if t != DROP:
+                if len(idx) == 0:
+                    raise MaskError(f"{fg}: kept expert count cannot be 0")
+                exp_counts.add(len(idx))
+        if len(exp_counts) > 1:
+            raise MaskError(f"MoE experts must keep a uniform expert count across layers, got {sorted(exp_counts)}")
+        if raw.get("vocab_keep") is not None:
+            if len(unpack_bitmap(raw["vocab_keep"])) == 0:
+                raise MaskError("vocab_keep cannot be empty")
+        app = raw.get("apprentice") or {}
+        switches = app.get("switches") or {}
+        for k, spec in switches.items():
+            _ = int(k)
+            unpack_bitmap(spec)
+        for _name, spec in (app.get("levels") or {}).items():
+            unpack_sparse_levels(spec)
+        if switches:
+            sw_mode = app.get("switch_mode")
+            checks["apprentice_switch_mode"] = sw_mode == "up_row_zero"
+            if sw_mode != "up_row_zero":
+                errors.append(f"apprentice.switch_mode must be 'up_row_zero' when switches are present, got {sw_mode!r}")
+    except Exception as e:
+        bitmaps_ok = False
+        errors.append(f"structural bitmap/level validation failed: {e}")
+    checks["bitmaps_valid"] = bitmaps_ok
+
+    if receipt_path is not None:
+        rp = Path(receipt_path)
+        if not rp.exists():
+            checks["receipt_valid"] = False
+            errors.append(f"receipt file not found: {rp}")
+        else:
+            try:
+                rec = json.loads(rp.read_text(encoding="utf-8"))
+            except Exception as e:
+                checks["receipt_valid"] = False
+                errors.append(f"invalid receipt JSON ({rp}): {e}")
+            else:
+                rec_ok = True
+                if "controls_complete" in rec or "controls_present" in rec or "controls_missing" in rec:
+                    present = set(rec.get("controls_present") or [])
+                    missing = [c for c in _REQUIRED_GENERATIVE_CONTROLS if c not in present]
+                    if rec.get("controls_complete") is not True:
+                        rec_ok = False
+                        errors.append(f"receipt controls_complete is not True (missing={rec.get('controls_missing') or missing})")
+                    if missing:
+                        rec_ok = False
+                        errors.append(f"receipt missing required controls: {missing}")
+                    if rec.get("accepted") is not True:
+                        rec_ok = False
+                        errors.append(f"receipt accepted is not True (got {rec.get('accepted')!r})")
+                elif "gate_on_record" in rec:
+                    if rec.get("gate_on_record") is not True:
+                        rec_ok = False
+                        errors.append("extraction receipt has gate_on_record != True")
+                else:
+                    rec_ok = False
+                    errors.append("receipt must contain generative learn controls (controls_complete) or extraction gate (gate_on_record)")
+                checks["receipt_valid"] = rec_ok
+
+    if configs_dir is not None:
+        from . import config as cfgmod
+        cdir = Path(configs_dir)
+        cfg_ok = True
+        checked_cfgs = 0
+        if not cdir.is_dir():
+            cfg_ok = False
+            errors.append(f"configs_dir not found: {cdir}")
+        else:
+            for cp in sorted(cdir.glob("*")):
+                if cp.suffix not in (".yaml", ".json"):
+                    continue
+                checked_cfgs += 1
+                kind = "learn" if "learn" in cp.name else "extract"
+                try:
+                    cfgmod.load_config(cp, kind)
+                except Exception as e:
+                    cfg_ok = False
+                    errors.append(f"config contract failed for {cp.name} (validated as {kind}): {e}")
+        checks["configs_valid"] = cfg_ok
+        checks["configs_checked"] = checked_cfgs
+
+    rebuild_info: dict | None = None
+    if source_gguf is not None:
+        from . import gguf_ops
+        sp = Path(source_gguf)
+        if not sp.exists():
+            checks["source_exists"] = False
+            errors.append(f"source GGUF not found: {sp}")
+        else:
+            checks["source_exists"] = True
+            if not skip_source_sha256 and _is_sha256_hex(src_sha):
+                actual_src_sha = _mask_sha256(sp)
+                sha_match = actual_src_sha.lower() == str(src_sha).lower()
+                checks["source_sha256_match"] = sha_match
+                if not sha_match:
+                    errors.append(f"source GGUF SHA-256 mismatch: mask pins {src_sha}, file has {actual_src_sha}")
+            try:
+                groups, _ = gguf_ops.adapter_from_gguf(sp, hf_dir)
+                validate(raw, groups)
+                checks["source_groups_valid"] = True
+            except Exception as e:
+                checks["source_groups_valid"] = False
+                errors.append(f"mask validation against source GGUF failed: {e}")
+                groups = None
+
+            if (rebuild or llama_bin is not None) and groups is not None and not errors:
+                from . import builder as bmod
+                from .runtime import Toolchain
+                tc = Toolchain(Path(llama_bin or ""), Path("/bin/true"), [""])
+                tmp_root = Path(tempfile.mkdtemp(prefix="chantless-verify-"))
+                try:
+                    out_a = tmp_root / "a" / "built.gguf"
+                    out_b = tmp_root / "b" / "built.gguf"
+                    res_a = bmod.Builder(tc, sp, groups, imatrix, tmp_root / "work-a", threads=threads, quantize_shards=shards).build(raw, out_a)
+                    res_b = bmod.Builder(tc, sp, groups, imatrix, tmp_root / "work-b", threads=threads, quantize_shards=shards).build(raw, out_b)
+                    sha_a = _mask_sha256(res_a.path)
+                    sha_b = _mask_sha256(res_b.path)
+                    eq = sha_a == sha_b and res_a.file_bytes == res_b.file_bytes
+                    checks["cli_rebuild_sha256_equal"] = eq
+                    rebuild_info = {"sha256_a": sha_a, "sha256_b": sha_b, "file_bytes": res_a.file_bytes}
+                    if not eq:
+                        errors.append(f"double-build SHA-256 mismatch: {sha_a} vs {sha_b}")
+                    meas = raw.get("measured") or {}
+                    pinned_built = meas.get("built_sha256") or meas.get("built_gguf_sha256")
+                    if _is_sha256_hex(pinned_built):
+                        built_match = sha_a.lower() == str(pinned_built).lower()
+                        checks["measured_built_sha256_match"] = built_match
+                        if not built_match:
+                            errors.append(f"built GGUF SHA-256 {sha_a} != mask measured {pinned_built}")
+                except Exception as e:
+                    checks["cli_rebuild_sha256_equal"] = False
+                    errors.append(f"double-build verification failed: {e}")
+                finally:
+                    shutil.rmtree(tmp_root, ignore_errors=True)
+
+    summary = inspect_mask(p) if not errors and checks.get("schema_v3") else None
+    out = {
+        "ok": len(errors) == 0,
+        "mask": str(p),
+        "mask_sha256": _mask_sha256(p),
+        "checks": checks,
+        "errors": errors,
+    }
+    if rebuild_info is not None:
+        out["rebuild"] = rebuild_info
+    if summary is not None:
+        out["summary"] = {
+            "groups_total": summary["groups_total"],
+            "tier_counts": summary["tier_counts"],
+            "switches_off": summary["apprentice"]["switches_off"],
+            "mask_file_bytes": summary["mask_file_bytes"],
+        }
+    return out

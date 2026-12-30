@@ -92,6 +92,20 @@ def main():
     vl.add_argument("--kind", default="extract", choices=("extract", "learn", "sweep", "anneal"))
     vl.add_argument("--set", dest="overrides", action="append", default=[])
 
+    vm = sub.add_parser("verify-mask", help="mechanically verify a chantless.mask/v3 mask, receipts, configs, and optional double-build parity")
+    vm.add_argument("--mask", required=True, help="path to chantless.mask/v3 JSON file")
+    vm.add_argument("--source", help="optional frozen BF16/F16 source GGUF to validate groups, SHA-256, and double-build parity")
+    vm.add_argument("--hf-dir", help="optional HF config directory for shared-KV metadata")
+    vm.add_argument("--imatrix", help="importance-matrix GGUF (required when mask uses IQ tiers)")
+    vm.add_argument("--llama-bin", help="directory containing llama-quantize (enables double-build cli_rebuild_sha256_equal check with --source)")
+    vm.add_argument("--rebuild", action="store_true", help="run double-build cli_rebuild_sha256_equal check against --source")
+    vm.add_argument("--receipt", help="optional learn/extract receipt JSON to verify controls_complete or gate_on_record")
+    vm.add_argument("--configs-dir", help="optional configs directory to check against the learn/extract naming & schema contract")
+    vm.add_argument("--threads", type=int, default=8)
+    vm.add_argument("--shards", type=int, default=0)
+    vm.add_argument("--allow-trained-weights", action="store_true", help="allow non-empty weights.lineage")
+    vm.add_argument("--skip-source-sha256", action="store_true", help="skip source GGUF SHA-256 comparison")
+
     mkp = sub.add_parser("mask", help="inspect, diff, fork, merge, or pull chantless.mask/v3 thin masks")
     mk_sub = mkp.add_subparsers(dest="mask_cmd", required=True)
 
@@ -322,6 +336,27 @@ def main():
             print(json.dumps({"valid": True, "kind": a.kind, "sweep_id": model.sweep_id, "cells": len(cells)}, indent=2))
         else:
             print(json.dumps({"valid": True, "kind": a.kind}, indent=2))
+        return
+
+    if a.cmd == "verify-mask":
+        from . import mask as mk
+        res = mk.verify_mask(
+            a.mask,
+            source_gguf=a.source,
+            hf_dir=a.hf_dir,
+            imatrix=a.imatrix,
+            llama_bin=a.llama_bin,
+            receipt_path=a.receipt,
+            configs_dir=a.configs_dir,
+            rebuild=a.rebuild,
+            threads=a.threads,
+            shards=a.shards,
+            allow_trained_weights=a.allow_trained_weights,
+            skip_source_sha256=a.skip_source_sha256,
+        )
+        print(json.dumps(res, indent=2))
+        if not res["ok"]:
+            raise SystemExit(1)
         return
 
     if a.cmd == "sweep":

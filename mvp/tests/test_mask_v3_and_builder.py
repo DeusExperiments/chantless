@@ -765,4 +765,102 @@ def test_qwen3_golden_groups_and_mask():
     mk.validate(m, groups)
 
 
+def test_verify_mask_passes_all_shipped_masks_and_repo_configs():
+    shipped = sorted((ROOT / "masks").glob("*.json"))
+    assert len(shipped) >= 16
+    for mp in shipped:
+        res = mk.verify_mask(mp, configs_dir=ROOT / "mvp/configs")
+        assert res["ok"], f"{mp.name} failed verify_mask: {res['errors']}"
+        assert res["checks"]["schema_v3"] is True
+        assert res["checks"]["source_pinned"] is True
+        assert res["checks"]["zero_trained_floats"] is True
+        assert res["checks"]["configs_valid"] is True
+
+
+def test_verify_mask_rejects_raw_switches_bad_receipts_and_misnamed_configs(tmp_path: Path):
+    raw_sw = tmp_path / "raw.switches.json"
+    raw_sw.write_text(json.dumps({"20": [1, 2, 3]}), encoding="utf-8")
+    res_raw = mk.verify_mask(raw_sw)
+    assert res_raw["ok"] is False
+    assert res_raw["checks"]["schema_v3"] is False
+
+    sample_mask = sorted((ROOT / "masks").glob("*-apprentice-mask.json"))[0]
+    bad_rec = tmp_path / "bad_learn_receipt.json"
+    bad_rec.write_text(json.dumps({"controls_complete": False, "controls_present": ["base"], "accepted": False}), encoding="utf-8")
+    assert mk.verify_mask(sample_mask, receipt_path=bad_rec)["ok"] is False
+
+    good_rec = tmp_path / "good_learn_receipt.json"
+    good_rec.write_text(json.dumps({
+        "controls_complete": True,
+        "controls_present": ["base", "empty", "flipped", "shuffled"],
+        "accepted": True,
+    }), encoding="utf-8")
+    assert mk.verify_mask(sample_mask, receipt_path=good_rec)["ok"] is True
+
+    bad_cfg_dir = tmp_path / "cfgs"
+    bad_cfg_dir.mkdir()
+    (bad_cfg_dir / "alignment-v3.yaml").write_text(
+        "toolchain:\n  llama_bin: /bin\n  traj_kl: /bin/true\nlearn:\n  model: m.gguf\n  out_dir: out\n",
+        encoding="utf-8",
+    )
+    res_cfg = mk.verify_mask(sample_mask, configs_dir=bad_cfg_dir)
+    assert res_cfg["ok"] is False
+    assert res_cfg["checks"]["configs_valid"] is False
+
+
+def test_verify_mask_double_build_determinism(tmp_path: Path):
+    src = tmp_path / "tiny-bf16.gguf"
+    n_embd, n_ff, n_vocab = 64, 128, 32
+    rng = np.random.default_rng(7)
+    kvs = [
+        ("general.architecture", _pack_kv_str("qwen3")),
+        ("qwen3.block_count", _pack_kv_u32(1)),
+        ("qwen3.embedding_length", _pack_kv_u32(n_embd)),
+        ("qwen3.feed_forward_length", _pack_kv_u32(n_ff)),
+        ("qwen3.attention.head_count", _pack_kv_u32(2)),
+        ("qwen3.attention.head_count_kv", _pack_kv_u32(2)),
+        ("tokenizer.ggml.tokens", _pack_kv_str_arr([f"t{i}".encode() for i in range(n_vocab)])),
+    ]
+    def _bf16(shape):
+        return _f32_to_bf16_u16(rng.standard_normal(shape).astype(np.float32) * 0.02).tobytes()
+    def _f32(shape):
+        return rng.standard_normal(shape).astype(np.float32).tobytes()
+    tensors = [
+        ("token_embd.weight", [n_embd, n_vocab], 30, _bf16((n_vocab, n_embd))),
+        ("output.weight", [n_embd, n_vocab], 30, _bf16((n_vocab, n_embd))),
+        ("output_norm.weight", [n_embd], 0, _f32((n_embd,))),
+        ("blk.0.attn_norm.weight", [n_embd], 0, _f32((n_embd,))),
+        ("blk.0.attn_q.weight", [n_embd, n_embd], 30, _bf16((n_embd, n_embd))),
+        ("blk.0.attn_k.weight", [n_embd, n_embd], 30, _bf16((n_embd, n_embd))),
+        ("blk.0.attn_v.weight", [n_embd, n_embd], 30, _bf16((n_embd, n_embd))),
+        ("blk.0.attn_output.weight", [n_embd, n_embd], 30, _bf16((n_embd, n_embd))),
+        ("blk.0.ffn_norm.weight", [n_embd], 0, _f32((n_embd,))),
+        ("blk.0.ffn_gate.weight", [n_embd, n_ff], 30, _bf16((n_ff, n_embd))),
+        ("blk.0.ffn_up.weight", [n_embd, n_ff], 30, _bf16((n_ff, n_embd))),
+        ("blk.0.ffn_down.weight", [n_ff, n_embd], 30, _bf16((n_embd, n_ff))),
+    ]
+    _write_test_gguf(src, kvs, tensors)
+    groups, _ = gguf_ops.adapter_from_gguf(src)
+    m = mk.new_mask(groups, "BF16", {
+        "repo": "test/tiny-qwen3",
+        "revision": "deadbeef",
+        "gguf_sha256": mk._mask_sha256(src),
+    })
+    m["apprentice"] = {
+        "switch_mode": "up_row_zero",
+        "switches": {"0": mk.pack_bitmap([0, 3, 7], n_ff)},
+        "levels": {},
+        "decision": {},
+    }
+    mp = tmp_path / "tiny-mask.json"
+    mp.write_text(json.dumps(m), encoding="utf-8")
+
+    res = mk.verify_mask(mp, source_gguf=src, rebuild=True)
+    assert res["ok"], res["errors"]
+    assert res["checks"]["source_sha256_match"] is True
+    assert res["checks"]["cli_rebuild_sha256_equal"] is True
+    assert res["rebuild"]["sha256_a"] == res["rebuild"]["sha256_b"]
+
+
+
 

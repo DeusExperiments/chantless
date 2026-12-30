@@ -31,6 +31,8 @@ python -m pytest \
   mvp/tests/test_principles_enforcement.py \
   mvp/tests/test_bat_contracts.py \
   -q
+# For mask PRs, also run the mechanical mask/receipt/rebuild gate:
+chantless verify-mask --mask masks/<your-mask>.json --configs-dir mvp/configs
 ```
 
 ### Config & Test Contracts
